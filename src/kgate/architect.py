@@ -46,7 +46,7 @@ from .inference import NodeInference, EdgeInference
 from .knowledgegraph import KnowledgeGraph
 from .preprocessing import prepare_knowledge_graph, SUPPORTED_SEPARATORS
 from .samplers import NegativeSampler, PositionalNegativeSampler, BernoulliNegativeSampler, UniformNegativeSampler, MixedNegativeSampler
-from .utils import parse_config, load_knowledge_graph, set_random_seeds, find_best_model, merge_kg, plot_learning_curves, save_config
+from .utils import parse_config, load_knowledge_graph, set_random_seeds, find_best_model, merge_kg, plot_learning_curves, save_config, RandomState
 
 
 # Configure logging
@@ -996,6 +996,9 @@ class Architect(Module):
             "decoder": self.decoder,
             "optimizer": self.optimizer,
             "trainer": trainer,
+            # Restored on resume so a stopped-and-reloaded run matches an uninterrupted one (#33)
+            "early_stopping": early_stopping,
+            "random_state": RandomState(),
         }
 
         if self.encoder is not None:
@@ -1037,9 +1040,6 @@ class Architect(Module):
             self.decoder.to(self.device)
             self.knowledge_graph.embeddings.to(self.device)
 
-        # Attach checkpoint handler to trainer and call save_checkpoint_to_cpu
-        trainer.add_event_handler(Events.EPOCH_COMPLETED(every = self.save_interval), save_checkpoint_to_cpu)
-    
         checkpoint_best_handler: ModelCheckpoint = ModelCheckpoint(
             dirname = self.checkpoints_directory,
             filename_prefix = "best_model",
@@ -1059,6 +1059,10 @@ class Architect(Module):
             to_save
         )
 
+        # Attached last so the checkpoint captures the early stopping counter and RNG state
+        # after this epoch's evaluation, not before it.
+        trainer.add_event_handler(Events.EPOCH_COMPLETED(every = self.save_interval), save_checkpoint_to_cpu)
+
         save_config(self.config)
 
         if checkpoint_file is not None:
@@ -1066,7 +1070,11 @@ class Architect(Module):
                 logging.info(f"Resuming training from checkpoint: {checkpoint_file}")
                 logging.info(f"edge_embeddings size: {self.knowledge_graph.edge_embeddings.size()}")
                 checkpoint = torch.load(checkpoint_file, weights_only = False)
-                Checkpoint.load_objects(to_load = to_save, checkpoint = checkpoint)
+                missing = [key for key in to_save if key not in checkpoint]
+                if missing:
+                    logging.warning(f"Checkpoint predates {missing} being saved, resumed training will not exactly match an uninterrupted run.")
+                to_load = {key: value for key, value in to_save.items() if key not in missing}
+                Checkpoint.load_objects(to_load = to_load, checkpoint = checkpoint)
 
                 logging.info("Checkpoint loaded successfully.")
                 with open(self.train_metrics_file, mode = "a", newline = "") as file:
