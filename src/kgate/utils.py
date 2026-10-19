@@ -233,6 +233,31 @@ def set_random_seeds(seed: int) -> None:
     torch.cuda.manual_seed_all(seed)
 
 
+class RandomState:
+    """
+    Snapshot of every random generator KGATE uses, so a training resumed from a
+    checkpoint draws the exact same random numbers as an uninterrupted one.
+
+    Exposes `state_dict`/`load_state_dict` so it can be handed to an Ignite `Checkpoint`
+    alongside the model, optimizer and trainer.
+    """
+
+    def state_dict(self) -> dict:
+        return {
+            "python": random.getstate(),
+            "numpy": np.random.get_state(),
+            "torch": torch.get_rng_state(),
+            "cuda": torch.cuda.get_rng_state_all() if torch.cuda.is_available() else [],
+        }
+
+    def load_state_dict(self, state: dict) -> None:
+        random.setstate(state["python"])
+        np.random.set_state(state["numpy"])
+        torch.set_rng_state(state["torch"])
+        if torch.cuda.is_available() and state["cuda"]:
+            torch.cuda.set_rng_state_all(state["cuda"])
+
+
 def compute_triplet_proportions(knowledge_graph: "KnowledgeGraph"
                                 ) -> dict:
     """
