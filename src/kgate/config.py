@@ -1530,7 +1530,7 @@ class Learning_Rate_Scheduler_Configuration:
     """
     def __init__(self, lr_scheduler_configuration):
         self._configuration = lr_scheduler_configuration
-        self._parameters = {}
+        self._parameters = lr_scheduler_configuration["params"]
 
     def __repr__(self):
         config_repr = "\n".join([f"{key}: {value}" for key, value in self._configuration.items()])
