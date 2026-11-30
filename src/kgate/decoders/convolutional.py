@@ -15,6 +15,8 @@ from torch import Tensor, cat
 import torch.nn as nn
 from torch.nn import Module, functional as F
 
+from .scoring_utils import candidate_dot
+
 
 
 class ConvolutionalDecoder(Module):
@@ -935,7 +937,7 @@ class ConvE(ConvolutionalDecoder):
             projected = F.relu(self.projection(conv_flat))  # [batch_size, dim]
 
             # Dot with all tail candidates: [batch_size, node_count]
-            scores = torch.einsum('bd,bcd->bc', projected, tail_embeddings)  # [batch_size, node_count]
+            scores = candidate_dot(projected, tail_embeddings)  # [batch_size, node_count]
 
         elif len(head_embeddings.shape) == 3:
             # --- Head prediction ---

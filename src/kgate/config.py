@@ -716,6 +716,7 @@ class Encoder_Configuration:
         - `Default`: not a proper encoder but randomly initialized vectors.
         - `GCN`: GNN encoder from :class:`~torch_geometric.nn.SAGEConv`.
         - `GAT`: GNN encoder from :class:`~torch_geometric.nn.GATv2Con`.
+        - `RGCN`: relational GNN encoder from :class:`~torch_geometric.nn.RGCNConv`.
 
         It is also possible to add your own custom encoder to the configuration, in
         which case you should call :func:`~Config.encoder.register_name` to make sure
@@ -768,6 +769,120 @@ class Encoder_Configuration:
         assert gnn_layers >= 0 and isinstance(gnn_layers, int), f"GNN layers must be 0 or a positive integer, but got {gnn_layers}"
 
         self._configuration["gnn_layer_number"] = gnn_layers
+
+    @property
+    def subgraph_sampling(self) -> str:
+        """
+        The subgraph sampling strategy used by the GNN encoder.
+
+        - `k_hop` (default): exact `gnn_layers`-hop neighborhood of the batch's nodes.
+          On dense graphs this neighborhood can cover (nearly) the whole knowledge graph,
+          in which case the encoder cost is independent of the batch size.
+        - `neighbor`: bounded per-hop fanout sampling (the sampling engine behind
+          PyTorch Geometric's `NeighborLoader`), so that the subgraph size stays
+          proportional to the batch size even on dense graphs. This is an
+          approximation (neighborhoods are truncated at `neighbor_fanout` per hop),
+          to be treated as an ablation when comparing against `k_hop`.
+          Requires the `pyg-lib` package.
+        - `full`: the whole training graph at every batch, without any sampling. On dense
+          graphs, where the `k_hop` neighborhood of a batch is (nearly) the whole graph, this
+          avoids extracting the subgraph at every batch. See also `full_graph_threshold`.
+
+        Defaults to `k_hop`.
+        """
+        return self._configuration.get("subgraph_sampling", "k_hop")
+
+    @subgraph_sampling.setter
+    def subgraph_sampling(self, subgraph_sampling: str):
+        assert subgraph_sampling in ("k_hop", "neighbor", "full"), \
+            f"subgraph_sampling must be 'k_hop', 'neighbor' or 'full', but got {subgraph_sampling!r}"
+
+        self._configuration["subgraph_sampling"] = subgraph_sampling
+
+    @property
+    def neighbor_fanout(self) -> int:
+        """
+        The maximum number of neighbors sampled per node per hop when
+        `subgraph_sampling` is `neighbor`.
+
+        Ignored otherwise. Defaults to 16.
+        """
+        return self._configuration.get("neighbor_fanout", 16)
+
+    @neighbor_fanout.setter
+    def neighbor_fanout(self, neighbor_fanout: int):
+        assert neighbor_fanout >= 1 and isinstance(neighbor_fanout, int), \
+            f"neighbor_fanout must be a positive integer, but got {neighbor_fanout}"
+
+        self._configuration["neighbor_fanout"] = neighbor_fanout
+
+    @property
+    def full_graph_threshold(self) -> float | None:
+        """
+        With `k_hop` subgraph sampling, the fraction of the training graph's nodes above which
+        the k-hop subgraph of a batch is replaced by the whole training graph.
+
+        The k-hop subgraph of the first training batch is measured: if it covers at least this
+        fraction of the nodes, the full training graph (whose edge structure is computed once
+        and kept on the device) is used for every batch. The full graph contains the k-hop
+        neighborhood of every node, so the batch nodes keep the same receptive field, while the
+        per-batch subgraph extraction is skipped.
+
+        Set to `false` in the configuration file to always extract the k-hop subgraph.
+        Returns None when disabled. Defaults to 0.8.
+        """
+        value = self._configuration.get("full_graph_threshold", 0.8)
+        if value is False or value is None:
+            return None
+        return float(value)
+
+    @full_graph_threshold.setter
+    def full_graph_threshold(self, full_graph_threshold: float | bool | None):
+        if full_graph_threshold is None:
+            full_graph_threshold = False
+        if full_graph_threshold is not False:
+            assert not isinstance(full_graph_threshold, bool) and 0 < full_graph_threshold <= 1, \
+                f"full_graph_threshold must be a number in (0, 1] or false, but got {full_graph_threshold!r}"
+        self._configuration["full_graph_threshold"] = full_graph_threshold
+
+    @property
+    def rgcn_num_bases(self) -> int | None:
+        """
+        Number of basis matrices of the RGCN encoder (basis decomposition of the relation weights).
+
+        Only used by the `RGCN` encoder. 0 (default) means no decomposition: one full weight
+        matrix per relation. Returns None in that case.
+        """
+        value = self._configuration.get("rgcn_num_bases", 0)
+        return int(value) if value else None
+
+    @rgcn_num_bases.setter
+    def rgcn_num_bases(self, rgcn_num_bases: int | None):
+        rgcn_num_bases = rgcn_num_bases or 0
+        assert isinstance(rgcn_num_bases, int) and rgcn_num_bases >= 0, \
+            f"rgcn_num_bases must be a non-negative integer, but got {rgcn_num_bases!r}"
+        self._configuration["rgcn_num_bases"] = rgcn_num_bases
+
+    @property
+    def group_by(self) -> str:
+        """
+        How the GCN and GAT encoders group the edges into convolutions.
+
+        - `triplet_type` (default): one convolution per triplet type (head type, edge, tail type), and one
+          self-loop convolution per node type.
+        - `relation`: one convolution per relation (edge name), shared by all its triplet types (e.g. both
+          directions of a relation), and a single self-loop convolution. Fewer parameters, and the rare
+          triplet types share the weights of their relation.
+
+        The RGCN encoder always uses one weight per relation.
+        """
+        return self._configuration.get("group_by", "triplet_type")
+
+    @group_by.setter
+    def group_by(self, group_by: str):
+        assert group_by in ("triplet_type", "relation"), \
+            f"group_by must be 'triplet_type' or 'relation', but got {group_by!r}"
+        self._configuration["group_by"] = group_by
 
 class Decoder_Configuration:
     """
@@ -1639,6 +1754,25 @@ class Training_Configuration:
         assert new_batch_size > 0, f"Evaluation batch size must be at least 1, but got {new_batch_size}"
 
         self._configuration["evaluation_batch_size"] = new_batch_size
+
+    @property
+    def mixed_precision(self) -> bool:
+        """
+        Whether to run the forward passes under bfloat16 mixed precision (`torch.autocast`).
+
+        Applies to the encoder, decoder and loss during training, and to the encoder pass
+        that computes the node embeddings for evaluation (scoring and ranking are kept in
+        float32 so that close candidates are ranked correctly). Only used on CUDA devices
+        that support bfloat16; ignored otherwise. Parameters and optimizer states stay in float32.
+
+        Defaults to False.
+        """
+        return bool(self._configuration.get("mixed_precision", False))
+
+    @mixed_precision.setter
+    def mixed_precision(self, mixed_precision: bool):
+        assert isinstance(mixed_precision, bool), f"mixed_precision must be a boolean, but got {mixed_precision!r}"
+        self._configuration["mixed_precision"] = mixed_precision
 
     @property
     def evaluation_interval(self) -> int:

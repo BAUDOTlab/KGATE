@@ -251,7 +251,8 @@ def filter_scores(  scores: Tensor,
                     missing: Literal["head", "tail", "edge"],
                     first_index: Tensor,
                     second_index: Tensor,
-                    true_index: Tensor | None
+                    true_index: Tensor | None,
+                    known_triplets: "KnownTripletIndex | None" = None
                     ) -> Tensor:
     """
     Filter a score tensor to ignore the score attributed to true node or edge except the ones that are being predicted.
@@ -280,6 +281,10 @@ def filter_scores(  scores: Tensor,
     : Tensor containing the index of the nodes or edges currently being predicted.
     : If omitted, every true index will be filtered out.
 
+    **known_triplets** *(KnownTripletIndex, optional)*
+    : A prebuilt index of `graphindices`. Building it once and passing it for every batch
+    : avoids re-indexing the triplets at each call. If omitted, it is built from `graphindices`.
+
     Returns
     -------
     
@@ -287,33 +292,145 @@ def filter_scores(  scores: Tensor,
     : Tensor of shape [batch_size, n] with -Inf values for all true node/edge index except the ones being predicted.
     
     """
-    batch_size = scores.shape[0]
+    index = known_triplets if known_triplets is not None else KnownTripletIndex(graphindices)
+
     filtered_scores = scores.clone()
-
-    if missing == "edge":
-        first_mask = torch.isin(graphindices[0], first_index)
-        second_mask = torch.isin(graphindices[1], second_index)
-        missing_index = 2
-    else:
-        node_index = 0 if missing == "tail" else 1
-        missing_index = 1 - node_index
-        first_mask = torch.isin(graphindices[node_index], first_index)
-        second_mask = torch.isin(graphindices[2], second_index)
-
-    for i in range(batch_size):
-        if true_index is None:
-            true_mask = torch.zeros(graphindices.size(1), dtype = torch.bool)
-        else:
-            true_mask = torch.isin(graphindices[missing_index], true_index[i])
-
-        true_targets = graphindices[missing_index, 
-                                    first_mask & 
-                                    second_mask & 
-                                    ~true_mask
-                                ]
-        filtered_scores[i, true_targets] = - float('Inf')
+    index.filter_(filtered_scores,
+                  missing = missing,
+                  first_index = first_index,
+                  second_index = second_index,
+                  true_index = true_index)
 
     return filtered_scores
+
+
+
+class KnownTripletIndex:
+    """
+    Sorted index of the known (true) triplets of a knowledge graph, used to filter
+    scores in link prediction evaluation and inference.
+
+    For each of the three prediction modes (missing tail, head or edge), the true
+    triplets are sorted by a combined key of the two known parts:
+
+    - missing tail: key = head * edge_bound + edge, value = tail
+    - missing head: key = tail * edge_bound + edge, value = head
+    - missing edge: key = head * node_bound + tail, value = edge
+
+    Looking up the true answers of a batch of queries is then a `searchsorted` on
+    the keys, so filtering costs O(batch_size * log(triplet_count) + number of true
+    answers), instead of a scan of every triplet for each query.
+
+    The index is built once (a few sorts of the triplet list) and can be reused for
+    every batch, as long as the set of true triplets does not change.
+
+    Arguments
+    ---------
+
+    **graphindices** *(torch.Tensor, dtype: torch.long, shape: [4, triplet_count] or [3, triplet_count])*
+    : Every true triplet (head, tail, edge, ...). Only the first three rows are used.
+
+    **device** *(torch.device or str, optional)*
+    : Device on which the index is stored. Defaults to the device of `graphindices`.
+
+    """
+    def __init__(self, graphindices: Tensor, device: torch.device | str | None = None):
+        self.device = torch.device(device) if device is not None else graphindices.device
+        triplets = graphindices[:3].to(device = self.device, dtype = torch.long)
+
+        if triplets.shape[1] > 0:
+            self.node_bound = int(triplets[:2].max()) + 1
+            self.edge_bound = int(triplets[2].max()) + 1
+        else:
+            self.node_bound = self.edge_bound = 1
+
+        heads, tails, edges = triplets[0], triplets[1], triplets[2]
+
+        self._lookups = {
+            "tail": self._build(heads * self.edge_bound + edges, tails),
+            "head": self._build(tails * self.edge_bound + edges, heads),
+            "edge": self._build(heads * self.node_bound + tails, edges),
+        }
+
+    @staticmethod
+    def _build(keys: Tensor, values: Tensor) -> Tuple[Tensor, Tensor]:
+        keys, order = torch.sort(keys, stable = True)
+        return keys, values[order]
+
+    def lookup(self,
+               missing: Literal["head", "tail", "edge"],
+               first_index: Tensor,
+               second_index: Tensor
+               ) -> Tuple[Tensor, Tensor]:
+        """
+        Get every true answer for a batch of queries.
+
+        Arguments
+        ---------
+
+        **missing** *("head", "tail" or "edge")*
+        : The part of the triplet that is being predicted.
+
+        **first_index**, **second_index** *(torch.Tensor, dtype: torch.long, shape: [batch_size])*
+        : The two known parts of each query, with the same convention as `filter_scores`:
+        : (head, edge) for a missing tail, (tail, edge) for a missing head, (head, tail) for a missing edge.
+
+        Returns
+        -------
+
+        **rows** *(torch.Tensor, dtype: torch.long, shape: [answer_count])*
+        : The query (row of the batch) each answer belongs to.
+
+        **answers** *(torch.Tensor, dtype: torch.long, shape: [answer_count])*
+        : The true answers (node or edge indices).
+        """
+        sorted_keys, values = self._lookups[missing]
+        first_index = first_index.to(self.device, dtype = torch.long)
+        second_index = second_index.to(self.device, dtype = torch.long)
+
+        bound = self.node_bound if missing == "edge" else self.edge_bound
+        # Queries with indices outside of the known range cannot match any triplet
+        # (and would otherwise collide with valid keys).
+        valid = (first_index >= 0) & (first_index < self.node_bound) & (second_index >= 0) & (second_index < bound)
+        query_keys = first_index * bound + second_index
+
+        starts = torch.searchsorted(sorted_keys, query_keys, right = False)
+        ends = torch.searchsorted(sorted_keys, query_keys, right = True)
+        counts = torch.where(valid, ends - starts, torch.zeros_like(starts))
+
+        rows = torch.repeat_interleave(torch.arange(query_keys.shape[0], device = self.device), counts)
+        # Position of each answer within its query's range of the sorted keys
+        offsets = torch.arange(rows.shape[0], device = self.device) - torch.repeat_interleave(torch.cumsum(counts, dim = 0) - counts, counts)
+        positions = torch.repeat_interleave(starts, counts) + offsets
+
+        return rows, values[positions]
+
+    def filter_(self,
+                scores: Tensor,
+                *,
+                missing: Literal["head", "tail", "edge"],
+                first_index: Tensor,
+                second_index: Tensor,
+                true_index: Tensor | None
+                ) -> Tensor:
+        """
+        In-place version of `filter_scores`: set to -Inf the score of every true answer
+        of each query, except the one being predicted (`true_index`), if given.
+
+        Returns the modified `scores` tensor.
+        """
+        rows, answers = self.lookup(missing, first_index, second_index)
+        rows = rows.to(scores.device)
+        answers = answers.to(scores.device)
+
+        if true_index is not None:
+            true_index = true_index.to(scores.device, dtype = torch.long)
+            keep = answers != true_index[rows]
+            rows, answers = rows[keep], answers[keep]
+
+        scores[rows, answers] = - float("Inf")
+
+        return scores
 
 
 

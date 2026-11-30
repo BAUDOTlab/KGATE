@@ -1,0 +1,14 @@
+# Configuration preset to be compatible with TorchKGE
+# Compatibility modes have the highest weight to be applied last
+preset_weight = 10
+[model.normalization]
+initial_normalization = "L2"
+
+training_normalization = "L2"
+
+
+[model.loss]
+reduction = "sum"
+
+[optimizer.parmas]
+weight_decay = 0

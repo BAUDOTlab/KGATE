@@ -382,6 +382,108 @@ class TestEncoderInput:
         input = kg.get_encoder_input(seed_nodes=torch.tensor([0]), hop_count=1, mask=mask)
         assert "Node" in input.x_dict
 
+    def test_get_encoder_input_invalid_sampling(self, embedded_kg):
+        with pytest.raises(ValueError, match="sampling strategy"):
+            embedded_kg.get_encoder_input(seed_nodes=torch.tensor([0]), hop_count=1, sampling="bogus")
+
+    def test_get_encoder_input_neighbor(self, embedded_kg):
+        kg = embedded_kg
+        input = kg.get_encoder_input(seed_nodes=torch.tensor([0, 1]), hop_count=1, sampling="neighbor", neighbor_fanout=2)
+        # Bounded: the two seeds plus at most `neighbor_fanout` new neighbors each (with overlap).
+        n_nodes = input.x_dict["Node"].shape[0]
+        assert 2 <= n_nodes <= 2 + 2 * 2
+        # Neighbor sampling always keeps the seeds in the boundary.
+        assert set(input.node_mapping["Node"].tolist()) >= {0, 1}
+        # Every sampled edge endpoint stays inside the subgraph.
+        for edge_list in input.edge_index.values():
+            assert edge_list.max() < n_nodes
+
+    def test_get_encoder_input_neighbor_two_hops(self, embedded_kg):
+        kg = embedded_kg
+        input = kg.get_encoder_input(seed_nodes=torch.tensor([0]), hop_count=2, sampling="neighbor", neighbor_fanout=2)
+        n_nodes = input.x_dict["Node"].shape[0]
+        assert 1 <= n_nodes <= 1 + 2 + 4
+        for edge_list in input.edge_index.values():
+            assert edge_list.max() < n_nodes
+
+    def test_get_encoder_input_neighbor_mask_leakage(self, embedded_kg):
+        kg = embedded_kg
+        mask = torch.zeros(16, dtype=torch.bool)
+        mask[0] = True  # only triplet (n0, n1, E1) is visible
+        input = kg.get_encoder_input(seed_nodes=torch.tensor([0]), hop_count=2, sampling="neighbor", neighbor_fanout=8, mask=mask)
+        # No node outside the visible triplet may enter the subgraph.
+        assert set(input.node_mapping["Node"].tolist()) <= {0, 1}
+        # And the only sampled (non-self) edge is the visible triplet itself.
+        real_edges = [edge_list for key, edge_list in input.edge_index.items() if key != ("Node", "self", "Node")]
+        assert len(real_edges) == 1
+        assert real_edges[0].shape == (2, 1)
+
+    def test_neighbor_sample_frontier_not_identity(self, embedded_kg):
+        """Seeds with non-contiguous, non-zero node ids only yield edges of the graph."""
+        kg = embedded_kg
+        csr = kg._build_sample_csr(kg.graphindices)
+
+        for _ in range(50):
+            eid, boundary = kg._neighbor_sample(torch.tensor([3, 5]), [2, 2], csr)
+            assert eid.unique().numel() == eid.numel()
+            assert ((eid >= 0) & (eid < 16)).all()
+            assert len(boundary) >= 2
+
+    def test_neighbor_sample_bounded_and_valid(self, embedded_kg):
+        kg = embedded_kg
+        mask = torch.ones(16, dtype=torch.bool)
+        graphindices = kg.graphindices[:, mask]
+        csr = kg._build_sample_csr(graphindices)
+        eid, boundary = kg._neighbor_sample(torch.tensor([0, 1]), [2, 2], csr)
+        # The seeds are always kept in the boundary.
+        assert set(boundary.tolist()) >= {0, 1}
+        # The boundary is bounded: seeds + seeds*fanout + (seeds*fanout)*fanout (with overlap).
+        assert boundary.numel() <= 2 + 2 * 2 + 2 * 2 * 2
+        # Each sampled triplet appears once, and its endpoints are inside the boundary.
+        assert eid.unique().numel() == eid.numel()
+        src, dst = graphindices[0, eid], graphindices[1, eid]
+        assert set(src.tolist()) | set(dst.tolist()) <= set(boundary.tolist())
+
+    def test_neighbor_sample_reaches_in_neighbors(self, embedded_kg):
+        kg = embedded_kg
+        mask = torch.zeros(16, dtype=torch.bool)
+        mask[0] = True  # only triplet (n0, n1, E1)
+        csr = kg._build_sample_csr(kg.graphindices[:, mask])
+        # Seeding on the tail must reach the head through the in-adjacency.
+        eid, boundary = kg._neighbor_sample(torch.tensor([1]), [1], csr)
+        assert set(boundary.tolist()) == {0, 1}
+        assert eid.tolist() == [0]
+
+    def test_neighbor_sample_fanout_bound_per_node(self, embedded_kg):
+        # Node 0 has 4 incident triplets (2 out, 2 in): with a fanout of 2, a single hop
+        # samples exactly 2 of them, without replacement.
+        kg = embedded_kg
+        csr = kg._build_sample_csr(kg.graphindices)
+        degree = int(((kg.graphindices[0] == 0) | (kg.graphindices[1] == 0)).sum())
+        assert degree > 2
+        for _ in range(20):
+            eid, _ = kg._neighbor_sample(torch.tensor([0]), [2], csr)
+            assert eid.numel() == 2
+
+    def test_get_encoder_input_neighbor_encoder_forward(self, embedded_kg):
+        from kgate.encoders import GATEncoder
+
+        kg = embedded_kg
+        input = kg.get_encoder_input(seed_nodes=torch.tensor([0, 1, 2]), hop_count=1, sampling="neighbor", neighbor_fanout=2)
+
+        encoder = GATEncoder(list(kg.triplet_types),
+                            embedding_dimensions = 4,
+                            gat_layer_count = 1,
+                            device = "cpu")
+        out = encoder(input.x_dict, input.edge_index)
+
+        assert out["Node"].shape[0] == input.x_dict["Node"].shape[0]
+        assert torch.isfinite(out["Node"]).all()
+
+        # Gradients flow through the sampled subgraph.
+        out["Node"].sum().backward()
+        assert any(param.grad is not None and param.grad.abs().sum() > 0 for param in encoder.parameters())
+
 
 class TestCleaning:
     def test_flatten_embeddings(self, embedded_kg):
@@ -394,3 +496,108 @@ class TestCleaning:
         kg.triplet_types.append(("Node", "self", "Node"))
         kg.clean()
         assert ("Node", "self", "Node") not in kg.triplet_types
+
+
+class TestSanityCheck:
+    def _checks(self, kg):
+        return {issue["check"] for issue in kg.sanity_check()}
+
+    def test_consistent_graph_has_no_issues(self, kg):
+        assert kg.sanity_check() == []
+
+    def test_consistent_hetero_graph_has_no_issues(self, hetero_kg):
+        assert hetero_kg.sanity_check() == []
+
+    def test_consistent_graph_with_masks_has_no_issues(self, embedded_kg):
+        assert embedded_kg.sanity_check() == []
+
+    def test_detects_duplicate_node_index(self, kg):
+        kg.node_to_index["n0"] = 7  # n7 already uses index 7
+        checks = self._checks(kg)
+        assert "node_to_index.unique" in checks
+
+    def test_detects_non_contiguous_node_index(self, kg):
+        # Removing an identifier leaves a hole in the index range
+        del kg.node_to_index["n3"]
+        checks = self._checks(kg)
+        assert "node_to_index.contiguous" in checks
+
+    def test_detects_unknown_node_in_graphindices(self, kg):
+        kg.graphindices[0, 0] = kg.node_count  # out-of-range head index
+        checks = self._checks(kg)
+        assert "graphindices.nodes_known" in checks
+
+    def test_detects_unknown_tail_in_graphindices(self, kg):
+        kg.graphindices[1, 0] = kg.node_count + 5
+        checks = self._checks(kg)
+        assert "graphindices.nodes_known" in checks
+
+    def test_detects_unknown_edge_in_graphindices(self, kg):
+        kg.graphindices[2, 0] = kg.edge_count
+        checks = self._checks(kg)
+        assert "graphindices.edges_known" in checks
+
+    def test_detects_unknown_triplet_type_in_graphindices(self, kg):
+        kg.graphindices[3, 0] = len(kg.triplet_types)
+        checks = self._checks(kg)
+        assert "graphindices.triplet_types_known" in checks
+
+    def test_detects_inconsistent_triplet_type(self, hetero_kg):
+        # Triplet 0 is (A, E1, B) but claims to be triplet type 1 = (B, E2, A)
+        hetero_kg.graphindices[3, 0] = 1
+        checks = self._checks(hetero_kg)
+        assert "triplet_types.consistency" in checks
+
+    def test_detects_unregistered_triplet_type(self, hetero_kg):
+        # (B, E2, A) is no longer registered, so triplet 4 can no longer be resolved
+        del hetero_kg.triplet_type_to_index[(1, 1, 0)]
+        checks = self._checks(hetero_kg)
+        assert "triplet_types.consistency" in checks
+
+    def test_detects_metadata_mismatch(self, hetero_kg):
+        hetero_kg.metadata.loc[0, "id"] = "unknown_node"
+        checks = self._checks(hetero_kg)
+        assert "node_to_index.metadata_consistency" in checks
+
+    def test_detects_broken_node_type_to_global(self, kg):
+        kg.node_type_to_global["Node"] = kg.node_type_to_global["Node"][:-1]
+        checks = self._checks(kg)
+        assert "node_types.consistency" in checks
+
+    def test_detects_overlapping_masks(self, embedded_kg):
+        embedded_kg.train_mask[0] = True
+        embedded_kg.test_mask[0] = True
+        checks = self._checks(embedded_kg)
+        assert "masks.exclusive" in checks
+
+    def test_reported_issues_reference_offending_triplets(self, kg):
+        kg.graphindices[0, 0] = kg.node_count
+        issues = [issue for issue in kg.sanity_check() if issue["check"] == "graphindices.nodes_known"]
+        assert issues
+        # the offending triplet is quoted in the report, with the resolvable identifiers
+        assert "column 0" in issues[0]["message"]
+        assert "n1" in issues[0]["message"] and "E1" in issues[0]["message"]
+
+    def test_raise_on_error(self, kg):
+        kg.node_to_index["n0"] = 7
+        with pytest.raises(ValueError, match="sanity check"):
+            kg.sanity_check(raise_on_error=True)
+
+    def test_sanity_check_is_read_only(self, kg):
+        # The check must not modify the knowledge graph, not even a broken one
+        kg.node_to_index["n0"] = 7  # intentional corruption
+        snapshot = {
+            "node_to_index": kg.node_to_index.copy(),
+            "edge_to_index": kg.edge_to_index.copy(),
+            "graphindices": kg.graphindices.clone(),
+            "triplet_types": kg.triplet_types.copy(),
+            "triplet_type_to_index": kg.triplet_type_to_index.copy(),
+            "node_types": kg.node_types.clone(),
+        }
+        kg.sanity_check()
+        assert kg.node_to_index == snapshot["node_to_index"]
+        assert kg.edge_to_index == snapshot["edge_to_index"]
+        torch.testing.assert_close(kg.graphindices, snapshot["graphindices"])
+        assert kg.triplet_types == snapshot["triplet_types"]
+        assert kg.triplet_type_to_index == snapshot["triplet_type_to_index"]
+        torch.testing.assert_close(kg.node_types, snapshot["node_types"])

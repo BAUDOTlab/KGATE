@@ -48,7 +48,7 @@ from .decoders import (
     TransR,
     TorusE,
 )
-from .encoders import GATEncoder, GCNEncoder
+from .encoders import GATEncoder, GCNEncoder, RGCNEncoder
 from .evaluators import LinkPredictionEvaluator, TripletClassificationEvaluator
 from .initializers import FeatureInitializer, Initializer, Node2VecInitializer
 from .knowledgegraph import KnowledgeGraph
@@ -126,14 +126,14 @@ def initialize_initializer(configuration: Initializer_Configuration,
 def initialize_encoder(configuration: Encoder_Configuration,
                        knowledge_graph: KnowledgeGraph,
                        encoder_node_embedding_dimensions: int,
-                       encoder_name: Literal["GCN", "GAT", "Node2Vec", ""] = "",
+                       encoder_name: Literal["GCN", "GAT", "RGCN", "Node2Vec", ""] = "",
                        gnn_layers: int = 0
-                       ) -> GCNEncoder | GATEncoder | None:
+                       ) -> GCNEncoder | GATEncoder | RGCNEncoder | None:
     """
     Create and initialize the encoder object according to the configuration or arguments.
 
     The encoder is created from PyG encoding layers. Currently, the implemented encoders 
-    are a random initialization, **GCN** [1]_, **GAT** [2]_. See the encoder class for a detailed
+    are a random initialization, **GCN** [1]_, **GAT** [2]_, **RGCN** [3]_. See the encoder class for a detailed
     explanation of the encoders.
 
     If both configuration and arguments are given, the arguments take priority.
@@ -180,15 +180,38 @@ def initialize_encoder(configuration: Encoder_Configuration,
     if gnn_layers == 0:
         gnn_layers = configuration.gnn_layers
 
-    edge_types = knowledge_graph.triplet_types
+    # Only the triplet types that occur in the graph: the negative samplers register every
+    # (head type, edge, tail type) combination in `triplet_types` for corrupted triplets, and
+    # an encoder created after them (e.g. in `Architect.load_best_model`) would otherwise not
+    # match the one created for training.
+    present_triplet_types = set(knowledge_graph.graphindices[3].unique().tolist()) if knowledge_graph.triplet_count > 0 else set()
+    edge_types = [triplet_type for index, triplet_type in enumerate(knowledge_graph.triplet_types)
+                  if index in present_triplet_types]
 
     device: torch.device | str = "cuda" if torch.cuda.is_available() else "cpu"
 
+    # The fused encoders need the input dimensions: use the existing node embeddings if they are
+    # already initialized, otherwise the encoder dimensions (as produced by the default initializer).
+    input_dimensions = encoder_node_embedding_dimensions
+    embeddings = getattr(knowledge_graph, "embeddings", None)
+    if embeddings is not None and hasattr(embeddings, "node_embeddings") and len(embeddings.node_embeddings) > 0:
+        input_dimensions = embeddings.node_embeddings[0].shape[1]
+    group_by = configuration.group_by if configuration is not None else "triplet_type"
+
     match encoder_name:
         case "GCN": 
-            encoder = GCNEncoder(edge_types, encoder_node_embedding_dimensions, gnn_layers, device=device)
+            encoder = GCNEncoder(edge_types, encoder_node_embedding_dimensions, gnn_layers, group_by = group_by,
+                                 input_dimensions = input_dimensions, device = device)
         case "GAT":
-            encoder = GATEncoder(edge_types, encoder_node_embedding_dimensions, gnn_layers, device=device)
+            encoder = GATEncoder(edge_types, encoder_node_embedding_dimensions, gnn_layers, group_by = group_by,
+                                 input_dimensions = input_dimensions, device = device)
+        case "RGCN":
+            encoder = RGCNEncoder(edge_types,
+                                  encoder_node_embedding_dimensions,
+                                  gnn_layers,
+                                  num_bases = configuration.rgcn_num_bases if configuration is not None else None,
+                                  input_dimensions = input_dimensions,
+                                  device = device)
         case _:
             encoder = None
             logging.warning(f"Unrecognized encoder {encoder_name}, will not use any.")
@@ -721,6 +744,7 @@ def initialize_evaluator(configuration: Evaluation_Configuration,
                     encoder = architect.encoder,
                     decoder = architect.decoder,
                     normalizer = architect.normalizer,
+                    mixed_precision = getattr(architect, "mixed_precision", False),
                 )
             else:
                 evaluator = TripletClassificationEvaluator(

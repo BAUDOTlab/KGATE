@@ -77,6 +77,7 @@ context_size = 8
 # Supported options are:
 # - GCN: Graph Convolutional Network proposed by Kipf & Welling 2017
 # - GAT: Graph Attention Network improvment proposed by Brody et al. 2021
+# - RGCN: Relational Graph Convolutional Network proposed by Schlichtkrull et al. 2018
 name = "None" #Lookup table
 gnn_layer_number = 1
 
@@ -90,6 +91,44 @@ gnn_aggregation_mode = "mean"
 # of the encoder.
 # Supports any PyToch activation function
 gnn_activation_function = "ReLU"
+
+# How the encoder's subgraph is sampled around the batch's nodes.
+# - k_hop: exact gnn_layer_number-hop neighborhood (default). On dense graphs this can
+#   cover (nearly) the whole knowledge graph, so the encoder cost is independent of
+#   the batch size.
+# - neighbor: bounded per-hop fanout sampling (the sampling engine behind PyTorch
+#   Geometric's NeighborLoader). The subgraph size then stays proportional to the
+#   batch size even on dense graphs. This is an approximation (neighborhoods are
+#   truncated at neighbor_fanout per hop), to be treated as an ablation.
+#   Requires the pyg-lib package (https://data.pyg.org/whl/).
+# - full: the whole training graph at every batch, without sampling.
+subgraph_sampling = "k_hop"
+
+# Maximum number of neighbors sampled per node per hop when
+# subgraph_sampling is "neighbor". Ignored otherwise.
+neighbor_fanout = 16
+
+# With subgraph_sampling = "k_hop": if the k-hop subgraph of a training batch covers at
+# least this fraction of the training graph's nodes, the whole training graph is used as
+# encoder input for every batch instead (its structure is computed once and kept on the
+# device). The batch nodes keep the same receptive field, but the subgraph is no longer
+# extracted at every batch, which dominates the training time on dense graphs.
+# Set to false to always extract the k-hop subgraph.
+# Setting subgraph_sampling = "full" always uses the whole training graph.
+full_graph_threshold = 0.8
+
+# Number of basis matrices of the RGCN encoder (basis decomposition of the relation
+# weights, Schlichtkrull et al. 2018). 0 means one full weight matrix per relation.
+# Ignored by the other encoders.
+rgcn_num_bases = 0
+
+# How the GCN and GAT encoders group the edges into convolutions:
+# - triplet_type: one convolution per (head type, edge, tail type), and one self-loop
+#   convolution per node type (default).
+# - relation: one convolution per edge name, shared by all its triplet types (e.g. both
+#   directions of a relation), and a single self-loop convolution. Fewer parameters.
+# The RGCN encoder always uses one weight per relation.
+group_by = "triplet_type"
 
 [model.decoder]
 # The decoder learns from the embedding to reconstruct the graph.
@@ -246,6 +285,11 @@ evaluation_interval = 10
 
 # Size of an evaluation and inference batch. Must be smaller than the training batch, as evaluation takes a lot more memory.
 evaluation_batch_size = 32
+
+# Run the forward passes in bfloat16 mixed precision (torch.autocast) on CUDA GPUs that
+# support it: faster and lighter GNN encoder passes. Parameters stay in float32, and
+# link prediction scores and ranks are computed in float32. Ignored on CPU.
+mixed_precision = false
 
 # Number of epochs after which a checkpoint is saved to retain the training state of a model.
 save_interval = 5

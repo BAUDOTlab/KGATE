@@ -327,6 +327,34 @@ class Architect(Module):
 
 
     @property
+    def mixed_precision(self) -> bool:
+        """
+        Whether the forward passes run under bfloat16 autocast.
+
+        True when `[training] mixed_precision` is set in the configuration and the device is
+        a CUDA GPU supporting bfloat16. A warning is logged (once) if it is requested but
+        not available.
+        """
+        if not self.configuration.training.mixed_precision:
+            return False
+
+        available = self.device.type == "cuda" and torch.cuda.is_bf16_supported()
+        if not available and not getattr(self, "_mixed_precision_warned", False):
+            logging.warning("Mixed precision (bfloat16) was requested but is only supported on CUDA GPUs with bfloat16 support: running in float32.")
+            self._mixed_precision_warned = True
+
+        return available
+
+
+    def autocast(self) -> torch.autocast:
+        """
+        The autocast context of the forward passes: bfloat16 if `mixed_precision` is enabled,
+        disabled (float32) otherwise.
+        """
+        return torch.autocast(device_type = self.device.type, dtype = torch.bfloat16, enabled = self.mixed_precision)
+
+
+    @property
     def encoder_node_embedding_dimensions(self) -> int:
         """
         The embedding dimensions in the output of the encoder (or initialized if there is no encoder).
@@ -515,8 +543,8 @@ class Architect(Module):
             # We only initialize the embeddings if they don't already exist to
             # avoid optimizer parameter mismatch (among other pitfalls)
             self.initializer.initialize_all_embeddings(self.knowledge_graph,
-                                                        node_embedding_dimensions = self.node_embedding_dimensions,
-                                                        edge_embedding_dimensions = self.edge_embedding_dimensions,
+                                                        node_embedding_dimensions = self.encoder_node_embedding_dimensions,
+                                                        edge_embedding_dimensions = self.encoder_edge_embedding_dimensions,
                                                         device = self.device,
                                                         inplace = True)
 
@@ -964,6 +992,9 @@ class Architect(Module):
         assert checkpoint_node_count == self.knowledge_graph.node_count, f"Mismatch between the number of nodes in the checkpoint ({checkpoint_node_count}) and the current configuration ({self.knowledge_graph.node_count})!"
 
         if "encoder" in checkpoint:
+            if self.encoder is not None and hasattr(self.encoder, "upgrade_state_dict"):
+                # Checkpoints of the per-triplet-type HeteroConv encoders of earlier versions
+                checkpoint["encoder"] = self.encoder.upgrade_state_dict(dict(checkpoint["encoder"]))
             assert checkpoint["encoder"].keys() == self.encoder.state_dict().keys(), "Mismatch between the checkpoint convolution layers and the current configuration's."
 
         return checkpoint
@@ -1041,36 +1072,33 @@ class Architect(Module):
         : Parameter containing the embeddings of the corresponding nodes.
         """
         if self.encoder is not None:
-            seed_nodes: Tensor = batch[:2].unique().cpu()
+            seed_nodes: Tensor = batch[:2].unique()
             hop_count: int = self.encoder.layer_count
 
             input = knowledge_graph.get_encoder_input(
                 seed_nodes = seed_nodes,
                 hop_count = hop_count,
-                mask = mask)
+                mask = mask,
+                sampling = self.configuration.encoder.subgraph_sampling,
+                neighbor_fanout = self.configuration.encoder.neighbor_fanout,
+                full_graph_threshold = self.configuration.encoder.full_graph_threshold,
+                homogeneous = getattr(self.encoder, "homogeneous_input", False))
 
-            encoder_output: Dict[str, Tensor] = self.encoder(input.x_dict, input.edge_index)
+            all_embeddings, global_index = input.run(self.encoder)
 
-            all_indices = torch.cat([
-                index for index in input.node_mapping.values()
-            ])
-
-            all_embeddings = torch.cat([
-                encoder_output[node_type] for node_type in input.node_mapping.keys()
-            ])
-
-            # As I understand it, this tensor is larger than needs to be because it needs to account for every possible
-            # idx of the embeddings. It's not a logic problem as only the indices from the batch will be selected for the decoder,
-            # which corresponds to the indices that are filled here.
-            # TODO: See if making it a sparse tensor can spare memory
-            node_embeddings = torch.zeros(
-                (knowledge_graph.node_count, self.encoder_node_embedding_dimensions),
-                device = self.device,
-                dtype = torch.float
-            ).index_put_(
-                (all_indices,),
-                all_embeddings
-            )
+            if global_index is None:
+                # Full-graph input whose output is already in global node order
+                node_embeddings = all_embeddings
+            else:
+                # Only the rows of the batch's nodes are read by the decoder; the other rows stay at zero.
+                node_embeddings = torch.zeros(
+                    (knowledge_graph.node_count, all_embeddings.shape[1]),
+                    device = self.device,
+                    dtype = all_embeddings.dtype
+                ).index_put_(
+                    (global_index.to(self.device),),
+                    all_embeddings
+                )
         else:
             # Concatenate the embeddings of all node types, in the order of
             # node_type_to_global, so that global node indices can be used directly.
@@ -1170,14 +1198,19 @@ class Architect(Module):
         negative_batch = negative_batch.to(self.device)
 
         full_batch_indices = torch.cat((batch, negative_batch), dim=1)
-        node_embeddings = self.get_batch_embeddings(self.knowledge_graph, full_batch_indices, self.knowledge_graph.train_mask)
-        
-        
+
         self.optimizer.zero_grad()
 
-        # Compute loss with positive and negative triplets
-        positive_scores, negative_scores = self(batch, negative_batch, node_embeddings)
-        loss = self.loss(positive_scores, negative_scores)
+        # The encoder and decoder forward passes run under bfloat16 autocast if
+        # `[training] mixed_precision` is enabled (no-op otherwise).
+        with self.autocast():
+            node_embeddings = self.get_batch_embeddings(self.knowledge_graph, full_batch_indices, self.knowledge_graph.train_mask)
+
+            # Compute loss with positive and negative triplets
+            positive_scores, negative_scores = self(batch, negative_batch, node_embeddings)
+
+        # The loss is computed in float32 for numerical stability
+        loss = self.loss(positive_scores.float(), negative_scores.float())
         loss.backward()
 
         self.optimizer.step()
@@ -1300,25 +1333,11 @@ class Architect(Module):
 
         """        
         if self.encoder is not None:
-            node_embeddings: torch.Tensor = torch.zeros((self.knowledge_graph.node_count, self.encoder_node_embedding_dimensions), device="cpu", dtype=torch.float)
-
-            with torch.no_grad():
-                all_nodes = self.knowledge_graph.graphindices[:2].unique()
-                # TODO: use not the whole graphindices but the unique nodes instead
-                for i in range(self.knowledge_graph.graphindices.shape[1] // self.train_batch_size + 1):
-                    seed_nodes = all_nodes[i * self.train_batch_size : (i + 1) * self.train_batch_size]
-                    
-                    input = self.knowledge_graph.get_encoder_input(
-                        seed_nodes = seed_nodes,
-                        hop_count = self.encoder.layer_count
-                        )
-
-                    encoder_output: Dict[str, Tensor] = self.encoder(input.x_dict, input.edge_index)
-
-                    for node_type, indices in input.seed_mapping.items():
-                        node_type_index = self.knowledge_graph.node_type_to_index[node_type]
-                        node_type_mask = (self.knowledge_graph.node_types[seed_nodes] == node_type_index)
-                        node_embeddings[seed_nodes[node_type_mask]] = encoder_output[node_type][indices].cpu()
+            # A single encoder pass on the full graph (every triplet) gives the
+            # embedding of every node.
+            node_embeddings: torch.Tensor = self.knowledge_graph.encode_all_nodes(self.encoder,
+                                                                                  mask = None,
+                                                                                  mixed_precision = self.mixed_precision).cpu()
         else:
             # Concatenate the embeddings of all node types (in node_type_to_global
             # order) so that global node indices can be used directly.
@@ -1655,7 +1674,9 @@ class Architect(Module):
                                 node_embeddings = self.knowledge_graph.node_embeddings, 
                                 edge_embeddings = self.knowledge_graph.edge_embeddings,
                                 verbose = True,
-                                sphere_embeddings = sphere_embeddings)
+                                sphere_embeddings = sphere_embeddings,
+                                normalizer = self.normalizer if self.encoder is not None else None,
+                                mixed_precision = self.mixed_precision)
         
         if sphere_embeddings:
             # No ranks, hence no MRR: the scalar metric used by the training loop

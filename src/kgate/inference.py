@@ -9,7 +9,7 @@ from torch.utils.data import DataLoader, Dataset
 from .encoders import GNN
 from .decoders import TranslationalDecoder, BilinearDecoder, ConvolutionalDecoder
 from .knowledgegraph import KnowledgeGraph
-from .utils import filter_scores
+from .utils import filter_scores, KnownTripletIndex
 
 
 class Inference_KG(Dataset):
@@ -109,13 +109,17 @@ def generate_inference_embeddings(knowledge_graph: KnowledgeGraph,
                                               dtype = torch.float)
 
     encoder_input = knowledge_graph.get_encoder_input(seed_nodes = seed_nodes,
-                                         hop_count = encoder.layer_count)
-    encoder_output: Dict[str, Tensor] = encoder(encoder_input.x_dict, encoder_input.edge_index)
+                                         hop_count = encoder.layer_count,
+                                         homogeneous = getattr(encoder, "homogeneous_input", False))
+    output, global_index = encoder_input.run(encoder)
+    if global_index is None:
+        global_index = torch.arange(output.shape[0], device = output.device)
 
-    for node_type, indices in encoder_input.seed_mapping.items():
-        node_type_index = knowledge_graph.node_type_to_index[node_type]
-        node_type_mask = (knowledge_graph.node_types[seed_nodes] == node_type_index)
-        node_embeddings[seed_nodes[node_type_mask]] = encoder_output[node_type][indices]
+    # Keep only the seeds' embeddings (the other rows have a truncated receptive field)
+    is_seed = torch.zeros(knowledge_graph.node_count, dtype = torch.bool, device = global_index.device)
+    is_seed[seed_nodes.to(global_index.device)] = True
+    keep = is_seed[global_index]
+    node_embeddings[global_index[keep].to(device)] = output[keep].to(device = device, dtype = node_embeddings.dtype)
 
     return node_embeddings
 
@@ -224,6 +228,9 @@ class EdgeInference:
             predictions = torch.empty(size = (len(head_indices), top_k), device = device).long()
             scores = torch.empty(size = (len(head_indices), top_k), device = device)
 
+            # Index of the known triplets used to filter the scores, built once for all batches
+            known_triplets = KnownTripletIndex(self.knowledge_graph.graphindices, device = device)
+
             for i, batch in tqdm(enumerate(dataloader),
                                 total = len(dataloader),
                                 unit = "batch",
@@ -257,7 +264,8 @@ class EdgeInference:
                 else:
                     # Known (true) edges are filtered out, except in sphere mode
                     # (set retrieval keeps them in the predicted set).
-                    batch_scores = filter_scores(batch_scores, self.knowledge_graph.graphindices.to(device), "edge", head_indices, tail_indices, None)
+                    batch_scores = filter_scores(batch_scores, self.knowledge_graph.graphindices, "edge", head_indices, tail_indices, None,
+                                                 known_triplets = known_triplets)
 
                 batch_scores, indices = batch_scores.sort(descending = True)
 
@@ -381,6 +389,9 @@ class NodeInference:
             scores = torch.empty(size = (len(node_indices), top_k),
                                 device = device)
 
+            # Index of the known triplets used to filter the scores, built once for all batches
+            known_triplets = KnownTripletIndex(self.knowledge_graph.graphindices, device = device)
+
             for i, batch in tqdm(enumerate(dataloader),
                                 total = len(dataloader),
                                 unit = "batch",
@@ -429,11 +440,12 @@ class NodeInference:
                     # Known (true) nodes are filtered out, except in sphere mode
                     # (set retrieval keeps them in the predicted set).
                     batch_scores = filter_scores(batch_scores,
-                                                self.knowledge_graph.graphindices.to(device),
+                                                self.knowledge_graph.graphindices,
                                                 missing_triplet_part,
                                                 known_nodes,
                                                 known_edges,
-                                                None)
+                                                None,
+                                                known_triplets = known_triplets)
 
                 batch_scores, indices = batch_scores.sort(descending = True)
 

@@ -12,7 +12,8 @@ SUPPORTED_INITIALIZERS = [
 SUPPORTED_ENCODERS = [
     "None",
     "GCN",
-    "GAT"
+    "GAT",
+    "RGCN"
 ]
 
 # Builtin KGATE decoders

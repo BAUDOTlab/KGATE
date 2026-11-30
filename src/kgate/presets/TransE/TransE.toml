@@ -1,0 +1,13 @@
+# Configuration preset for the TransE decoder according to Brodes et al. 2013
+preset_weight = 1
+
+[model.decoder]
+name = "TransE"
+
+[model.normalizer]
+initial_parameters = "edge"
+
+training_parameters = "node"
+
+[model.loss]
+name = "Margin"

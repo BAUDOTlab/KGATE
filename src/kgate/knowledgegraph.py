@@ -35,12 +35,33 @@ logging.basicConfig(
 
 class EncoderInput:
     def __init__(self,
-                x_dict: Dict[str, Tensor],
-                edge_list: Dict[Tuple[str, str, str], Tensor],
-                node_mapping: Dict[str, Tensor],
-                seed_mapping: Dict[str, Tensor]):
+                x_dict: Dict[str, Tensor] | None,
+                edge_list: Dict[Tuple[str, str, str], Tensor] | None,
+                node_mapping: Dict[str, Tensor] | None,
+                seed_mapping: Dict[str, Tensor] | None,
+                full_graph: bool = False,
+                global_order: bool = False,
+                *,
+                x: Tensor | None = None,
+                homogeneous_edge_index: Tensor | None = None,
+                edge_triplet_type: Tensor | None = None,
+                node_index: Tensor | None = None,
+                node_type: Tensor | None = None,
+                triplet_types: List[Tuple[str, str, str]] | None = None,
+                node_type_names: List[str] | None = None):
         """
         Object simulating the needed part of HeteroData to be fed to a Pytorch Geometric encoder from a subsampling according to a given batch.
+
+        It comes in one of two forms, depending on the encoder's `homogeneous_input` attribute:
+
+        - homogeneous (`x`, `homogeneous_edge_index`, `edge_triplet_type`, `node_index`, `node_type`), for the
+          encoders that process a single feature matrix and edge list (GCN, GAT, RGCN). It is built directly
+          from `graphindices`, without splitting the triplets per triplet type. The per-node-type fields are
+          then None.
+        - per node type (`x_dict`, `edge_list`, `node_mapping`, `seed_mapping`), for the encoders working on
+          PyTorch Geometric heterogeneous inputs (`homogeneous_input = False`, e.g. HGT).
+
+        Use `run` to apply an encoder to either form.
     
         Arguments
         ---------
@@ -59,6 +80,33 @@ class EncoderInput:
 
         **seed_mapping**: *(Dict[str, Tensor])*
         : Dictionary containing the same mapping as above, but only for nodes used to generate the input.
+
+        **full_graph** *(bool, default to False)*
+        : Whether the input is the whole (masked) graph.
+
+        **global_order** *(bool, default to False)*
+        : Whether the rows of the encoder output, concatenated in node type order, are in global node index order.
+
+        **x** *(Tensor, shape: [n, embedding_dimension], optional)*
+        : Homogeneous form: input embeddings of the nodes of the (sub)graph.
+
+        **homogeneous_edge_index** *(Tensor, dtype: torch.long, shape: [2, e], optional)*
+        : Homogeneous form: head and tail of each triplet, as row indices of `x`.
+
+        **edge_triplet_type** *(Tensor, dtype: torch.long, shape: [e], optional)*
+        : Homogeneous form: knowledge graph triplet type index of each triplet (`graphindices[3]`).
+
+        **node_index** *(Tensor, dtype: torch.long, shape: [n], optional)*
+        : Homogeneous form: global node index of each row of `x`.
+
+        **node_type** *(Tensor, dtype: torch.long, shape: [n], optional)*
+        : Homogeneous form: node type index of each row of `x`.
+
+        **triplet_types** *(List[Tuple[str, str, str]], optional)*
+        : Homogeneous form: the knowledge graph's triplet types, indexed by `edge_triplet_type`.
+
+        **node_type_names** *(List[str], optional)*
+        : Homogeneous form: the knowledge graph's node type names, indexed by `node_type`.
 
         Attributes
         ----------
@@ -84,17 +132,68 @@ class EncoderInput:
         self.edge_index = edge_list
         self.node_mapping = node_mapping
         self.seed_mapping = seed_mapping
+        # True when the input is the whole graph (see `KnowledgeGraph.get_full_graph_encoder_input`):
+        # `node_mapping` then lists every node of each type, in local index order.
+        self.full_graph = full_graph
+        # True when concatenating `node_mapping` in key order gives every global node index in
+        # order (`arange(node_count)`): the concatenated encoder output is then directly indexed
+        # by global node index.
+        self.global_order = global_order
 
+        self.x = x
+        self.homogeneous_edge_index = homogeneous_edge_index
+        self.edge_triplet_type = edge_triplet_type
+        self.node_index = node_index
+        self.node_type = node_type
+        self.triplet_types = triplet_types
+        self.node_type_names = node_type_names
+
+
+    @property
+    def homogeneous(self) -> bool:
+        """Whether the input is in the homogeneous form."""
+        return self.x is not None
+
+
+    def run(self, encoder: nn.Module) -> Tuple[Tensor, Tensor | None]:
+        """
+        Apply `encoder` to this input.
+
+        Returns
+        -------
+
+        **embeddings** *(Tensor, shape: [n, encoder_output_dimension])*
+        : The encoder output, one row per input node.
+
+        **global_index** *(Tensor, dtype: torch.long, shape: [n], or None)*
+        : The global node index of each row, or None if the rows are already in global node order
+        (row `i` is node `i`, for every node of the knowledge graph).
+        """
+        if self.homogeneous:
+            output = encoder.forward_homogeneous(self.x, self.homogeneous_edge_index, self.edge_triplet_type, self.node_type,
+                                                 triplet_types = self.triplet_types, node_types = self.node_type_names)
+            return output, (None if self.global_order else self.node_index)
+
+        encoder_output: Dict[str, Tensor] = encoder(self.x_dict, self.edge_index)
+        node_types = [node_type for node_type in self.node_mapping if node_type in encoder_output]
+        output = torch.cat([encoder_output[node_type] for node_type in node_types])
+        if self.global_order and len(node_types) == len(self.node_mapping):
+            return output, None
+
+        return output, torch.cat([self.node_mapping[node_type] for node_type in node_types]).to(output.device)
 
 
     def __repr__(self):
+        if self.homogeneous:
+            return (f"{self.__class__.__name__}(x: [{self.x.size(0)},{self.x.size(1)}], "
+                    f"edges: {self.homogeneous_edge_index.size(1)}, full_graph: {self.full_graph})")
         x_repr = "\n\t".join([
             f"{node}: {{ [{embedding.size(0)},{embedding.size(1)}] }}" 
             for node, embedding in self.x_dict.items()
             ])
         edge_repr = "\n\t".join([
             f"{edge}: {edge_index}"
-            for edge, edge_index in self.edge_list.items()
+            for edge, edge_index in self.edge_index.items()
         ])
         mapping_repr = "\n\t".join([
             f"{node_type}: {index}"
@@ -272,6 +371,15 @@ class KnowledgeGraph(Dataset):
             # broadcasted to missing nodes in subgraphs.
             self.node_types = torch.ones(self.node_count, dtype = torch.long).neg()
 
+            # Build triplet_type_to_index from the supplied triplet_types list,
+            for position, (head_type, edge_name, tail_type) in enumerate(self.triplet_types):
+                key = (
+                    self.node_type_to_index[head_type],
+                    self.edge_to_index[edge_name],
+                    self.node_type_to_index[tail_type],
+                )
+                self.triplet_type_to_index[key] = position
+
             for triplet_type in self.triplets.unique():
                 head_node_type, tail_node_type = self.triplet_types[triplet_type][0], self.triplet_types[triplet_type][2]
                 triplet_graphindices = self.graphindices[:, self.triplets == triplet_type]
@@ -361,6 +469,8 @@ class KnowledgeGraph(Dataset):
         self.train_mask = self.validation_mask = self.test_mask = torch.zeros(self.triplet_count, dtype = torch.bool)
 
         self._embeddings = KnowledgeGraphEmbeddings()
+
+        self.sanity_check(raise_on_error=True)
 
     def __len__(self):
         return self.triplet_count
@@ -1278,14 +1388,360 @@ class KnowledgeGraph(Dataset):
         return selected_edges
 
 
+    # Attributes holding derived caches (device copies, masked triplets, full-graph
+    # encoder structures). They are rebuilt on demand and never pickled.
+    _CACHE_ATTRIBUTES = ("_encoder_graph_cache", "_device_tensor_cache", "_homogeneous_layout_cache")
+
+    # Maximum number of (mask, device) entries kept in the encoder graph cache.
+    _ENCODER_GRAPH_CACHE_SIZE = 4
+
+
+    def __getstate__(self):
+        state = self.__dict__.copy()
+        for attribute in self._CACHE_ATTRIBUTES:
+            state.pop(attribute, None)
+        return state
+
+
+    @staticmethod
+    def _normalize_device(device: torch.device | str) -> torch.device:
+        """Make `cuda` and `cuda:<current>` compare equal."""
+        device = torch.device(device)
+        if device.type == "cuda" and device.index is None:
+            device = torch.device("cuda", torch.cuda.current_device())
+        return device
+
+
+    def _device_tensor(self, name: str, device: torch.device) -> Tensor:
+        """
+        Copy of the tensor attribute `name` on `device`, cached until the attribute is replaced.
+        """
+        source = getattr(self, name)
+        if self._normalize_device(source.device) == device:
+            return source
+
+        cache = self.__dict__.setdefault("_device_tensor_cache", {})
+        key = (name, str(device))
+        entry = cache.get(key)
+        if entry is None or entry[0] is not source:
+            entry = (source, source.to(device))
+            cache[key] = entry
+
+        return entry[1]
+
+
+    def _get_encoder_graph_cache(self, mask: Tensor | None, device: torch.device) -> dict:
+        """
+        Cached per-(mask, device) data used to build encoder inputs:
+
+        - `graphindices`: the masked triplets, on `device`;
+        - `full_graph`: the full-graph encoder structure (built lazily, see `get_full_graph_encoder_input`);
+        - `dense`: per `full_graph_threshold`, whether the k-hop subgraphs of a batch were found to
+          cover the masked graph enough to use the full graph instead;
+        - `node_total`: the number of nodes appearing in the masked triplets;
+        - `neighbor_csr`: the undirected CSR adjacency used by `neighbor` sampling (built lazily,
+          see `_build_sample_csr`);
+        - `homogeneous_full_graph`: the full-graph structure of the homogeneous encoder input (built
+          lazily, see `get_full_graph_encoder_input`).
+
+        The mask object itself is kept alive in the cache, so identity comparison is a safe key.
+        Entries are invalidated when `graphindices` is replaced (e.g. after `delete_triplets`).
+        """
+        cache = self.__dict__.setdefault("_encoder_graph_cache", [])
+
+        for entry in cache:
+            if entry["mask"] is mask and entry["device"] == device and entry["source"] is self.graphindices:
+                return entry
+
+        graphindices = self.graphindices if mask is None else self.graphindices[:, mask.to(self.graphindices.device)]
+
+        entry = {
+            "mask": mask,
+            "device": device,
+            "source": self.graphindices,
+            "graphindices": graphindices.to(device),
+            "full_graph": None,
+            "dense": {},
+            "node_total": None,
+            "neighbor_csr": None,
+            "homogeneous_full_graph": None,
+        }
+        cache.append(entry)
+        if len(cache) > self._ENCODER_GRAPH_CACHE_SIZE:
+            cache.pop(0)
+
+        return entry
+
+
+    def _build_full_graph_structure(self, graphindices: Tensor) -> Tuple[Dict, Dict, Dict, bool]:
+        """
+        Build the edge index dictionary, node mapping and seed mapping of the full graph
+        made of `graphindices` (plus every node of the knowledge graph), on the device of
+        `graphindices`. The local row of a node in its node type is its local index
+        (`global_to_local_indices`), so that `x_dict` can directly be the embedding tables.
+        """
+        device = graphindices.device
+        global_to_local = self._device_tensor("global_to_local_indices", device)
+
+        edge_index_dict: Dict[Tuple[str, str, str], Tensor] = {}
+
+        head_local = global_to_local[graphindices[0]]
+        tail_local = global_to_local[graphindices[1]]
+
+        type_order = torch.argsort(graphindices[3], stable = True)
+        unique_types, type_counts = torch.unique_consecutive(graphindices[3][type_order], return_counts = True)
+        start = 0
+        for triplet_index, count in zip(unique_types.tolist(), type_counts.tolist()):
+            segment = type_order[start:start + count]
+            start += count
+            edge_index_dict[self.triplet_types[triplet_index]] = torch.stack([head_local[segment], tail_local[segment]], dim = 0)
+
+        node_mapping: Dict[str, Tensor] = {}
+        seed_mapping: Dict[str, Tensor] = {}
+        for node_type in self.node_type_to_index:
+            global_index = self.node_type_to_global[node_type].to(device)
+            node_mapping[node_type] = global_index
+
+            positions = torch.arange(global_index.size(0), device = device)
+            edge_index_dict[(node_type, "self", node_type)] = torch.stack([positions, positions], dim = 0)
+            seed_mapping[node_type] = positions
+
+        concatenated = torch.cat(list(node_mapping.values())) if node_mapping else torch.empty(0, dtype = torch.long, device = device)
+        global_order = bool(concatenated.numel() == self.node_count
+                            and torch.equal(concatenated, torch.arange(self.node_count, device = device)))
+
+        return edge_index_dict, node_mapping, seed_mapping, global_order
+
+
+    def _homogeneous_layout(self, device: torch.device) -> dict:
+        """
+        Row layout of the homogeneous encoder input: the node embedding tables concatenated in node
+        type index order (`_flat_node_embeddings`). Cached per device until `node_types` is replaced.
+
+        - `node_index`: global node index of each row;
+        - `global_to_row`: row of each global node index;
+        - `global_order`: whether row `i` is node `i` (single node type, or type-contiguous indices);
+        - `node_type`: node type index of each row;
+        - `node_type_names`: node type names, indexed by node type index.
+        """
+        cache = self.__dict__.setdefault("_homogeneous_layout_cache", {})
+        entry = cache.get(str(device))
+        if entry is not None and entry["source"] is self.node_types:
+            return entry
+
+        ordered_types = sorted(self.node_type_to_index, key = self.node_type_to_index.get)
+        node_index = torch.cat([self.node_type_to_global[node_type] for node_type in ordered_types]).long().to(device)
+        global_to_row = torch.empty(self.node_count, dtype = torch.long, device = device)
+        global_to_row[node_index] = torch.arange(node_index.numel(), device = device)
+        global_order = bool(node_index.numel() == self.node_count
+                            and torch.equal(node_index, torch.arange(self.node_count, device = device)))
+
+        node_type_names = [None] * (max(self.node_type_to_index.values(), default = -1) + 1)
+        for node_type, type_index in self.node_type_to_index.items():
+            node_type_names[type_index] = node_type
+
+        entry = {"source": self.node_types, "node_index": node_index, "global_to_row": global_to_row, "global_order": global_order,
+                 "node_type": self.node_types.to(device)[node_index], "node_type_names": node_type_names}
+        cache[str(device)] = entry
+        return entry
+
+
+    def _flat_node_embeddings(self, device: torch.device) -> Tensor:
+        """
+        The node embeddings of every node type as a single matrix (rows: see `_homogeneous_layout`).
+        With a single node type, this is the embedding table itself (no copy).
+        """
+        tables = [table.to(device) for table in self.node_embeddings]
+        return tables[0] if len(tables) == 1 else torch.cat(tables, dim = 0)
+
+
+    def _homogeneous_encoder_input(self, subgraph: Tensor, subgraph_nodes: Tensor, seed_nodes: Tensor,
+                                   device: torch.device) -> EncoderInput:
+        """
+        Homogeneous encoder input of a sampled subgraph (`subgraph`: [4, e] triplets in global indices),
+        whose nodes are `subgraph_nodes` and the seeds (seeds without any triplet only get their root term).
+        """
+        node_index = torch.unique(torch.cat([subgraph_nodes.to(device), seed_nodes]))
+        row_of_global = torch.full((self.node_count,), -1, dtype = torch.long, device = device)
+        row_of_global[node_index] = torch.arange(node_index.numel(), device = device)
+
+        layout = self._homogeneous_layout(device)
+        rows = layout["global_to_row"][node_index]
+        x = self._flat_node_embeddings(device)[rows]
+
+        return EncoderInput(None, None, None, None,
+                            x = x, homogeneous_edge_index = row_of_global[subgraph[:2]],
+                            edge_triplet_type = subgraph[3], node_index = node_index, node_type = layout["node_type"][rows],
+                            triplet_types = self.triplet_types, node_type_names = layout["node_type_names"])
+
+
+    def get_full_graph_encoder_input(self,
+                                     *,
+                                     mask: Tensor | None = None,
+                                     device: torch.device | str | None = None,
+                                     homogeneous: bool = False
+                                     ) -> EncoderInput:
+        """
+        Build the `EncoderInput` of the whole graph (restricted to the triplets selected by `mask`).
+
+        Every node of the knowledge graph is part of the input (nodes without any triplet only get
+        their self-loop). The edge structure is computed once per (mask, device) and cached; only
+        `x_dict` is rebuilt at each call, and it holds the embedding tables themselves (no copy), so
+        that gradients flow directly to them.
+
+        On graphs where the `hop_count`-hop neighborhood of a batch covers most of the graph, this is
+        both cheaper than extracting the k-hop subgraph at each batch and the exact receptive field of
+        every node.
+
+        Arguments
+        ---------
+
+        **mask** *(torch.Tensor, dtype: bool, size: [triplet_count], optional)*
+        : Mask to limit the message passing to a given split of the KG (e.g. the training triplets).
+
+        **device** *(torch.device or str, optional)*
+        : Device of the returned input. Defaults to the device of the node embeddings.
+
+        **homogeneous** *(bool, default to False)*
+        : Build the homogeneous form of the input (see `EncoderInput`), for encoders whose
+        `homogeneous_input` attribute is True.
+
+        Returns
+        -------
+
+        **encoder_input** *(EncoderInput)*
+        : The full-graph encoder input. `node_mapping[node_type]` holds the global indices of every
+        node of that type, in local index order, and `seed_mapping[node_type]` is `arange` over them.
+        In the homogeneous form, `x` is the concatenated embedding tables and `node_index` the global
+        index of each of its rows.
+        """
+        device = self._normalize_device(device if device is not None else self.node_embeddings[0].device)
+
+        entry = self._get_encoder_graph_cache(mask, device)
+
+        if homogeneous:
+            layout = self._homogeneous_layout(device)
+            if entry["homogeneous_full_graph"] is None:
+                graphindices = entry["graphindices"]
+                entry["homogeneous_full_graph"] = (layout["global_to_row"][graphindices[:2]], graphindices[3])
+            edge_index, edge_triplet_type = entry["homogeneous_full_graph"]
+            return EncoderInput(None, None, None, None, full_graph = True, global_order = layout["global_order"],
+                                x = self._flat_node_embeddings(device), homogeneous_edge_index = edge_index,
+                                edge_triplet_type = edge_triplet_type, node_index = layout["node_index"],
+                                node_type = layout["node_type"], triplet_types = self.triplet_types,
+                                node_type_names = layout["node_type_names"])
+
+        if entry["full_graph"] is None:
+            entry["full_graph"] = self._build_full_graph_structure(entry["graphindices"])
+
+        edge_index_dict, node_mapping, seed_mapping, global_order = entry["full_graph"]
+
+        x_dict = {
+            node_type: self.node_embeddings[self.node_type_to_index[node_type]].to(device)
+            for node_type in node_mapping
+        }
+
+        return EncoderInput(x_dict, dict(edge_index_dict), dict(node_mapping), dict(seed_mapping),
+                            full_graph = True, global_order = global_order)
+
+
+    def encode_all_nodes(self,
+                         encoder: nn.Module,
+                         *,
+                         mask: Tensor | None = None,
+                         mixed_precision: bool = False,
+                         device: torch.device | str | None = None
+                         ) -> Tensor:
+        """
+        Run the encoder once on the full graph (restricted to the triplets selected by `mask`) and
+        return the embeddings of every node, indexed by global node index.
+
+        This replaces the extraction of the `hop_count`-hop subgraph of every node (in chunks), which
+        on dense graphs amounts to running the encoder on (nearly) the whole graph once per chunk.
+        It runs without gradient tracking. If the GPU runs out of memory, the pass is retried on CPU.
+
+        Arguments
+        ---------
+
+        **encoder** *(GNN)*
+        : The encoder, taking `(x_dict, edge_index_dict)` and returning a node type -> embeddings dictionary.
+
+        **mask** *(torch.Tensor, dtype: bool, size: [triplet_count], optional)*
+        : The triplets the encoder may pass messages through (e.g. the training triplets when
+        evaluating on the validation set). Defaults to every triplet.
+
+        **mixed_precision** *(bool, default to False)*
+        : Run the encoder under bfloat16 autocast (CUDA only). The output is returned as float32.
+
+        **device** *(torch.device or str, optional)*
+        : Device of the computation and of the output. Defaults to the device of the node embeddings.
+
+        Returns
+        -------
+
+        **node_embeddings** *(torch.Tensor, dtype: torch.float, shape: [node_count, encoder_output_dimensions])*
+        """
+        device = self._normalize_device(device if device is not None else self.node_embeddings[0].device)
+
+        try:
+            return self._encode_all_nodes_on(encoder, mask, device, mixed_precision)
+        except torch.OutOfMemoryError:
+            if device.type != "cuda":
+                raise
+            logging.warning("Out of GPU memory while encoding the full graph: retrying on CPU (slower).")
+            torch.cuda.empty_cache()
+
+        # Moving the module in place keeps the same Parameter objects, so the optimizer
+        # references stay valid once it is moved back.
+        encoder_device = next(encoder.parameters()).device
+        encoder.cpu()
+        try:
+            embeddings = self._encode_all_nodes_on(encoder, mask, torch.device("cpu"), False)
+        finally:
+            encoder.to(encoder_device)
+
+        return embeddings.to(device)
+
+
+    def _encode_all_nodes_on(self,
+                             encoder: nn.Module,
+                             mask: Tensor | None,
+                             device: torch.device,
+                             mixed_precision: bool
+                             ) -> Tensor:
+        encoder_input = self.get_full_graph_encoder_input(mask = mask, device = device,
+                                                          homogeneous = getattr(encoder, "homogeneous_input", False))
+
+        with torch.no_grad(), torch.autocast(device_type = device.type,
+                                             dtype = torch.bfloat16,
+                                             enabled = mixed_precision and device.type == "cuda"):
+            output, global_index = encoder_input.run(encoder)
+
+        output = output.float()
+        if global_index is None:
+            return output
+
+        node_embeddings = torch.zeros((self.node_count, output.shape[1]), device = device, dtype = torch.float)
+        node_embeddings[global_index] = output
+
+        return node_embeddings
+
+
     def get_encoder_input(  self, 
                             *,
                             seed_nodes: Tensor,
                             hop_count: int,
-                            mask: Tensor | None = None
+                            mask: Tensor | None = None,
+                            sampling: str = "k_hop",
+                            neighbor_fanout: int = 16,
+                            full_graph_threshold: float | None = None,
+                            homogeneous: bool = False
                             ) -> EncoderInput:
         """
         From a `graphindices`-like tensor and node embeddings, build the `EncoderInput` object that will be fed to the GNN encoder.
+
+        The subgraph extraction runs on the device of the node embeddings, and the masked triplets
+        are cached on that device, so that no full copy of the graph is made at each batch.
 
         Arguments
         ---------
@@ -1298,6 +1754,33 @@ class KnowledgeGraph(Dataset):
         **mask** *(torch.Tensor, dtype: bool, size: [triplet_count], optional)*
         : Mask to limit the subgraph to a given sample of the original KG.
 
+        **sampling** *(str, optional)*
+        : Subgraph sampling strategy.
+
+        - `k_hop` (default): exact `hop_count`-hop neighborhood of the seeds. On dense graphs the
+          neighborhood can cover (nearly) the whole KG, in which case the cost is independent of the
+          batch size.
+        - `neighbor`: bounded per-hop fanout sampling (the sampling engine behind PyTorch Geometric's
+          `NeighborLoader`/`NeighborSampler`), so that the subgraph size stays proportional to the
+          batch size even on dense graphs. Requires the `pyg-lib` package.
+        - `full`: the whole (masked) graph, without any sampling (see `get_full_graph_encoder_input`).
+
+        **neighbor_fanout** *(int, optional)*
+        : Maximum number of neighbors sampled per node per hop. Only used when `sampling` is `neighbor`.
+        Defaults to 16.
+
+        **full_graph_threshold** *(float, optional)*
+        : Only used with `k_hop` sampling. If the k-hop subgraph of the first batch covers at least this
+        fraction of the nodes of the masked graph, the full graph is used for this batch and every
+        following one (with the same mask), which avoids extracting a near-complete subgraph at each
+        batch. The full graph contains the k-hop neighborhood of every seed, so the seeds' receptive
+        field is unchanged. If None (default), the k-hop subgraph is always extracted.
+
+        **homogeneous** *(bool, default to False)*
+        : Build the homogeneous form of the input (see `EncoderInput`), for encoders whose
+        `homogeneous_input` attribute is True: the sampled triplets are kept as a single edge list
+        with their edge index, instead of being split per triplet type.
+
         Returns
         -------
         
@@ -1306,34 +1789,69 @@ class KnowledgeGraph(Dataset):
         from a subsampling according to a given batch.
         
         """
-        device = self.node_embeddings[0].device
+        device = self._normalize_device(self.node_embeddings[0].device)
 
-        if mask is not None:
-            graphindices = self.graphindices[:, mask]
+        if sampling == "full":
+            return self.get_full_graph_encoder_input(mask = mask, device = device, homogeneous = homogeneous)
+
+        if sampling not in ("k_hop", "neighbor"):
+            raise ValueError(f"Unknown encoder subgraph sampling strategy {sampling!r}; expected 'k_hop', 'neighbor' or 'full'.")
+
+        seed_nodes = seed_nodes.to(device).long().unique()
+
+        if sampling == "k_hop":
+            entry = self._get_encoder_graph_cache(mask, device)
+
+            if full_graph_threshold is not None and entry["dense"].get(full_graph_threshold):
+                return self.get_full_graph_encoder_input(mask = mask, device = device, homogeneous = homogeneous)
+
+            subgraph, subgraph_nodes = self._sample_khop_subgraph(
+                seed_nodes = seed_nodes,
+                hop_count = hop_count,
+                graphindices = entry["graphindices"]
+            )
+
+            if full_graph_threshold is not None and full_graph_threshold not in entry["dense"]:
+                if entry["node_total"] is None:
+                    entry["node_total"] = int(entry["graphindices"][:2].unique().numel())
+                coverage = subgraph_nodes.numel() / max(1, entry["node_total"])
+                entry["dense"][full_graph_threshold] = coverage >= full_graph_threshold
+                if entry["dense"][full_graph_threshold]:
+                    logging.info(f"The {hop_count}-hop subgraph of a batch covers {coverage:.1%} of the graph's nodes "
+                                 f"(threshold: {full_graph_threshold:.1%}): using the full graph as encoder input from now on.")
+                    return self.get_full_graph_encoder_input(mask = mask, device = device, homogeneous = homogeneous)
         else:
-            graphindices = self.graphindices
+            subgraph, subgraph_nodes = self._sample_neighbor_subgraph(
+                seed_nodes = seed_nodes.cpu(),
+                hop_count = hop_count,
+                mask = mask,
+                neighbor_fanout = neighbor_fanout
+            )
+            subgraph = subgraph.to(device)
+            subgraph_nodes = subgraph_nodes.to(device)
 
-        subset, edge_index, mapping, edge_mask = k_hop_subgraph(
-            node_idx = seed_nodes,
-            num_hops = hop_count,
-            edge_index = graphindices[:2]
-        )
+        if homogeneous:
+            return self._homogeneous_encoder_input(subgraph, subgraph_nodes, seed_nodes, device)
 
-        subgraph = graphindices[:, edge_mask]
+        node_types = self._device_tensor("node_types", device)
+        global_to_local_indices = self._device_tensor("global_to_local_indices", device)
 
         # Isolated seeds: seed nodes that appear in no triplet of the subgraph.
-        # k_hop_subgraph keeps them in `subset`, but with no edges they are absent
-        # from the subgraph, so they would get no x_dict row and no representation after the encoder pass.
-        all_subgraph_nodes = subgraph[:2].unique()
-        isolated_seeds = seed_nodes[~torch.isin(seed_nodes, all_subgraph_nodes)].unique()
+        # With `k_hop` sampling, `k_hop_subgraph` keeps them in its node subset, but with no edges
+        # they are absent from the subgraph, so they would get no x_dict row and no representation
+        # after the encoder pass. (With `neighbor` sampling, seeds are always part of the sampled
+        # boundary, so isolated seeds are already handled there.)
+        all_subgraph_nodes = subgraph_nodes
+        seen_nodes = torch.zeros(self.node_count, dtype = torch.bool, device = device)
+        seen_nodes[all_subgraph_nodes] = True
+        isolated_seeds = seed_nodes[~seen_nodes[seed_nodes]].unique()
 
-        missing_nodes_indices: Dict[str, Tensor] = defaultdict(lambda: torch.empty(0, dtype=torch.long))  # key: node type, value: isolated seed indices
+        missing_nodes_indices: Dict[str, Tensor] = defaultdict(lambda: torch.empty(0, dtype=torch.long, device=device))  # key: node type, value: isolated seed indices
         for node_type, node_type_index in self.node_type_to_index.items():
-            sel = isolated_seeds[self.node_types[isolated_seeds] == node_type_index]
+            sel = isolated_seeds[node_types[isolated_seeds] == node_type_index]
             if sel.numel() > 0:
                 missing_nodes_indices[node_type] = sel
 
-        triplet_type_indices = subgraph[3].unique()
         # Create empty tensor to preallocate memory with the correct dtype and device 
         node_indices: Dict[str, Tensor] = defaultdict(lambda: torch.empty(0, dtype=torch.long, device=device))
         seed_mapping = {}
@@ -1342,47 +1860,56 @@ class KnowledgeGraph(Dataset):
         x_dict = {}
 
         for node_type, node_type_index in self.node_type_to_index.items():
-            mask = self.node_types[all_subgraph_nodes] == node_type_index
-            node_indices[node_type] = all_subgraph_nodes[mask]
-
-        for triplet_index in triplet_type_indices:
-            triplet_type = self.triplet_types[triplet_index]
-            head_node_type, _, tail_node_type = triplet_type
-
-            mask: Tensor = subgraph[3] == triplet_index
-            triplets = subgraph[:, mask]
-
-            source_nodes = triplets[0]
-            target_nodes = triplets[1]
-        
-            head_sorted_identifiers, head_sorted_indices = torch.sort(node_indices[head_node_type])
-            tail_sorted_identifiers, tail_sorted_indices = torch.sort(node_indices[tail_node_type])
-
-            head_list = head_sorted_indices[torch.searchsorted(head_sorted_identifiers, source_nodes)]
-            tail_list = tail_sorted_indices[torch.searchsorted(tail_sorted_identifiers, target_nodes)]
-
-            edge_list = torch.stack([
-                head_list,
-                tail_list
-            ], dim = 0)
-
-            pyg_edge_index[triplet_type] = edge_list.to(device)
+            type_mask = node_types[all_subgraph_nodes] == node_type_index
+            node_indices[node_type] = all_subgraph_nodes[type_mask]
 
         # If we have node types without any sampled edge, we add them forcefully to node_indices here
         missing_node_types = [missing_node_type_key for missing_node_type_key in missing_nodes_indices if missing_node_type_key not in node_indices.keys()]
         for missing_node_type in missing_node_types:
             node_indices[missing_node_type] = missing_nodes_indices[missing_node_type]
             del missing_nodes_indices[missing_node_type]
-                                  
+
+        # Final per-type node lists (isolated seeds included), plus a single dense
+        # `global node index -> local row position` map. This replaces the former
+        # per-triplet-type `torch.sort` + `torch.searchsorted` pair, which re-sorted the
+        # same node lists once per triplet type present in the subgraph.
+        local_by_global = torch.full((self.node_count,), -1, dtype = torch.long, device = device)
         for node_type, indices in node_indices.items():
-            node_type_index = self.node_type_to_index[node_type]
             # Add missing nodes back here to be considered in the final input
             indices = torch.cat((indices, missing_nodes_indices[node_type])).long()
             node_indices[node_type] = indices
+            local_by_global[indices] = torch.arange(indices.numel(), dtype = torch.long, device = device)
 
-            local_index = self.global_to_local_indices[indices]
+        head_local = local_by_global[subgraph[0]]
+        tail_local = local_by_global[subgraph[1]]
+
+        # Group the subgraph's triplet rows by triplet type with a single stable argsort
+        # (replaces the per-type full scan `subgraph[3] == triplet_index` + boolean
+        # selection). The row order within each type is preserved, as in the former code.
+        type_order = torch.argsort(subgraph[3], stable = True)
+        type_sorted = subgraph[3][type_order]
+        unique_types, type_counts = torch.unique_consecutive(type_sorted, return_counts = True)
+
+        # A single device -> host transfer for the segment bounds
+        start = 0
+        for triplet_index, count in zip(unique_types.tolist(), type_counts.tolist()):
+            triplet_type = self.triplet_types[triplet_index]
+            seg = type_order[start:start + count]
+            start += count
+
+            edge_list = torch.stack([
+                head_local[seg],
+                tail_local[seg]
+            ], dim = 0)
+
+            pyg_edge_index[triplet_type] = edge_list
+
+        for node_type, indices in node_indices.items():
+            node_type_index = self.node_type_to_index[node_type]
+
+            local_index = global_to_local_indices[indices]
             x_dict[node_type] = self.node_embeddings[node_type_index][local_index]
-            
+
             # We add self-loops to each nodes, to make sure they are their own neighbors.
             triplet_type = (node_type, "self", node_type)
             self_loops = torch.arange(indices.size(0), device = device)
@@ -1390,23 +1917,181 @@ class KnowledgeGraph(Dataset):
             pyg_edge_index[triplet_type] = edge_index_self
 
             #seed node mapping
-            node_type_mask = (self.node_types[seed_nodes] == node_type_index)
+            node_type_mask = (node_types[seed_nodes] == node_type_index)
             current_seed_nodes = seed_nodes[node_type_mask]
 
             if len(current_seed_nodes) == 0:
                 continue
 
-            sorted_ids, permutation = torch.sort(indices)
-
-            local_seed_positions = permutation[
-                torch.searchsorted(sorted_ids, current_seed_nodes)
-            ]
+            # Under both sampling strategies the seeds are present in `indices` (`neighbor`
+            # sampling always includes them in the boundary; `k_hop` keeps them in its node
+            # subset), so the dense map yields their exact local positions.
+            local_seed_positions = local_by_global[current_seed_nodes]
 
             seed_mapping[node_type] = local_seed_positions
 
         encoder_input = EncoderInput(x_dict, pyg_edge_index, node_indices, seed_mapping)
-        
+
         return encoder_input
+
+
+    def _sample_khop_subgraph(self,
+                              *,
+                              seed_nodes: Tensor,
+                              hop_count: int,
+                              mask: Tensor | None = None,
+                              graphindices: Tensor | None = None
+                              ) -> Tuple[Tensor, Tensor]:
+        """
+        Extract the exact `hop_count`-hop subgraph of `seed_nodes` (default `get_encoder_input` strategy).
+
+        Arguments
+        ---------
+
+        **graphindices** *(torch.Tensor, shape: [4, n_triplets], optional)*
+        : The (already masked) triplets to sample from. If None, `self.graphindices[:, mask]` is used.
+
+        Returns
+        -------
+
+        **subgraph** *(torch.Tensor, shape: [4, n_triplets])*
+        : The masked triplets contained in the `hop_count`-hop neighborhood of the seeds, in global indices.
+
+        **subgraph_nodes** *(torch.Tensor, shape: [n_nodes])*
+        : The nodes appearing in `subgraph` (global indices).
+        """
+        if graphindices is None:
+            graphindices = self.graphindices if mask is None else self.graphindices[:, mask]
+
+        seed_nodes = seed_nodes.to(graphindices.device)
+
+        subset, edge_index, mapping, edge_mask = k_hop_subgraph(
+            node_idx = seed_nodes,
+            num_hops = hop_count,
+            edge_index = graphindices[:2],
+            num_nodes = self.node_count
+        )
+
+        subgraph = graphindices[:, edge_mask]
+
+        return subgraph, subgraph[:2].unique()
+
+
+    def _build_sample_csr(self, graphindices: Tensor) -> Tuple[Tensor, Tensor, Tensor]:
+        """
+        Build the undirected CSR adjacency of `graphindices` used for neighbor sampling.
+
+        Every triplet appears twice, once in the row of its head (with its tail as neighbor) and
+        once in the row of its tail (with its head as neighbor), so that a node samples from its
+        in- and out-neighborhood together. `eid` maps each CSR entry back to its triplet (row of
+        `graphindices`), so that sampled edges can be re-projected onto their original
+        (head -> tail) orientation and triplet type.
+
+        Returns
+        -------
+
+        **(rowptr, col, eid)** *(tuple of torch.Tensor, dtype torch.long, CPU)*
+        : The CSR row pointers, neighbors and triplet index of each entry.
+        """
+        triplet_count = graphindices.shape[1]
+        rows = torch.cat([graphindices[0], graphindices[1]]).cpu()
+        neighbors = torch.cat([graphindices[1], graphindices[0]]).cpu()
+        eids = torch.arange(triplet_count, dtype = torch.long).repeat(2)
+
+        order = torch.argsort(rows, stable = True)
+        rowptr = torch.zeros(self.node_count + 1, dtype = torch.long)
+        rowptr[1:] = torch.cumsum(torch.bincount(rows, minlength = self.node_count), dim = 0)
+
+        return rowptr, neighbors[order], eids[order]
+
+
+    def _neighbor_sample(self,
+                        seed_nodes: Tensor,
+                        num_neighbors: List[int],
+                        csr: Tuple[Tensor, Tensor, Tensor]
+                        ) -> Tuple[Tensor, Tensor]:
+        """
+        Bounded-fanout neighborhood sampling with `pyg_lib` (the sampling engine behind PyTorch
+        Geometric's `NeighborLoader`).
+
+        Expands `seed_nodes` hop by hop: at each hop, every frontier node samples up to `fanout`
+        neighbors (uniformly, without replacement) from its combined in- and out-neighborhood.
+        Each sampled triplet is returned once.
+
+        Arguments
+        ---------
+
+        **seed_nodes** *(torch.Tensor, dtype: torch.long, shape: [n_seeds])*
+        : Global node indices to sample around.
+
+        **num_neighbors** *(list[int], length: n_hops)*
+        : Maximum number of neighbors sampled per node at each hop.
+
+        **csr** *(tuple of torch.Tensor)*
+        : The undirected adjacency built by `_build_sample_csr`.
+
+        Returns
+        -------
+
+        **(eid, boundary)** *(tuple of torch.Tensor, dtype torch.long)*
+        : `eid` the sampled triplets, as indices (columns) of the sampled `graphindices`, each once;
+        `boundary` the global node indices of the sampled subgraph (seeds included).
+        """
+        try:
+            import pyg_lib
+        except ImportError as error:
+            raise ImportError("`subgraph_sampling = \"neighbor\"` requires the `pyg-lib` package, built for the installed "
+                              "PyTorch and CUDA versions (see https://data.pyg.org/whl/).") from error
+
+        rowptr, col, csr_eid = csr
+        seed_nodes = seed_nodes.cpu().long().unique()
+
+        if len(num_neighbors) == 0 or seed_nodes.numel() == 0:
+            return torch.empty(0, dtype = torch.long), seed_nodes
+
+        _, _, boundary, sampled_entries, _, _ = pyg_lib.sampler.neighbor_sample(
+            rowptr, col, seed_nodes, [int(fanout) for fanout in num_neighbors],
+            replace = False, directed = True, return_edge_id = True)
+
+        # A triplet can be sampled from both of its endpoints: keep it once.
+        eid = csr_eid[sampled_entries].unique()
+
+        return eid, boundary
+
+
+    def _sample_neighbor_subgraph(self,
+                                  *,
+                                  seed_nodes: Tensor,
+                                  hop_count: int,
+                                  mask: Tensor | None = None,
+                                  neighbor_fanout: int = 16
+                                  ) -> Tuple[Tensor, Tensor]:
+        """
+        Extract a bounded-fanout subgraph of `seed_nodes` (NeighborLoader-style sampling strategy).
+
+        See :func:`_neighbor_sample` for the sampling semantics.
+
+        Returns
+        -------
+
+        **subgraph** *(torch.Tensor, shape: [4, n_triplets])*
+        : The sampled triplets, in global indices, in their original (head, tail) orientation.
+
+        **subgraph_nodes** *(torch.Tensor, shape: [n_nodes])*
+        : The nodes of the sampled subgraph (global indices), including the seeds.
+        """
+        # The sampler runs on CPU: use the CPU entry of the encoder graph cache
+        entry = self._get_encoder_graph_cache(mask, torch.device("cpu"))
+        if entry["neighbor_csr"] is None:
+            entry["neighbor_csr"] = self._build_sample_csr(entry["graphindices"])
+
+        eid, boundary = self._neighbor_sample(
+            seed_nodes = seed_nodes,
+            num_neighbors = [neighbor_fanout] * max(0, int(hop_count)),
+            csr = entry["neighbor_csr"]
+        )
+
+        return entry["graphindices"][:, eid], boundary
 
 
     def flatten_embeddings(self) -> Tensor:
@@ -1438,6 +2123,274 @@ class KnowledgeGraph(Dataset):
         
         """
         self.triplet_types = [triplet for triplet in self.triplet_types if triplet[1] != "self"]
+
+    def sanity_check(self,
+                    max_examples: int = 5,
+                    raise_on_error: bool = False
+                    ) -> List[Dict[str, str]]:
+        """
+        Run a sanity check on the internal consistency of the knowledge graph.
+
+        This is a read-only check: it does not modify the knowledge graph. It verifies that
+
+        * `node_to_index` and `edge_to_index` are valid identifier-to-index mappings
+          (unique, non-negative and contiguous indices `0 .. count - 1`), so that every
+          index in the graph resolves to exactly one identifier and `node_count` /
+          `edge_count` are correct,
+        * every identifier used in `graphindices` exists: head and tail indices in
+          `node_to_index`, edge indices in `edge_to_index`, and triplet type indices in
+          `triplet_types`,
+        * each triplet is semantically consistent: its row-3 index matches
+          `triplet_type_to_index` for the (head node type, edge, tail node type) of the
+          triplet,
+        * the derived structures (`node_types`, `node_type_to_global`,
+          `global_to_local_indices` and the split masks) are consistent with the
+          primary mappings.
+
+        Arguments
+        ---------
+
+        **max_examples** *(int, optional, default to 5)*
+        : Maximum number of offending entries quoted in each issue report.
+
+        **raise_on_error** *(bool, optional, default to False)*
+        : If True, a `ValueError` is raised when at least one issue is found.
+        : Otherwise, the issues are logged and returned.
+
+        Returns
+        -------
+
+        **issues** *(List[Dict[str, str]])*
+        : One record per issue found, with keys `"check"`, `"severity"` and `"message"`.
+        : An empty list means the knowledge graph is consistent.
+
+        Raises
+        ------
+
+        **ValueError**
+        : If `raise_on_error` is True and at least one issue is found.
+
+        """
+        issues: List[Dict[str, str]] = []
+
+        def add_issue(check: str, message: str) -> None:
+            issues.append({"check": check, "severity": "error", "message": message})
+
+        def example_triplets(mask: Tensor) -> str:
+            """
+            Format up to `max_examples` triplet columns selected by `mask` as
+            `"(head, tail, edge)"` identifier tuples, for the issue report.
+
+            """
+            columns = mask.nonzero(as_tuple = True)[0][:max_examples]
+            index_to_node = {value: key for key, value in self.node_to_index.items()}
+            index_to_edge = {value: key for key, value in self.edge_to_index.items()}
+            unknown = "?"
+            examples = []
+            for column in columns:
+                head = index_to_node.get(self.head_indices[column].item(), unknown)
+                tail = index_to_node.get(self.tail_indices[column].item(), unknown)
+                edge = index_to_edge.get(self.edge_indices[column].item(), unknown)
+                examples.append(f"column {column.item()} ({head}, {tail}, {edge})")
+            return "; ".join(examples)
+
+        node_count = max(self.node_to_index.values()) + 1 if self.node_to_index else 0
+        edge_count = max(self.edge_to_index.values()) + 1 if self.edge_to_index else 0
+        known_node_indices = tensor(list(dict.fromkeys(self.node_to_index.values())), dtype = torch.long)
+        known_edge_indices = tensor(list(dict.fromkeys(self.edge_to_index.values())), dtype = torch.long)
+
+        # node_to_index / edge_to_index mappings 
+
+        for name, mapping in (("node_to_index", self.node_to_index), ("edge_to_index", self.edge_to_index)):
+            if not mapping:
+                continue  # an empty mapping is only an issue if graphindices references something (checked below)
+
+            indices = tensor(list(mapping.values()), dtype = torch.long)
+
+            if (indices < 0).any():
+                bad = indices[indices < 0].tolist()
+                add_issue(f"{name}.non_negative", f"{len(bad)} negative index value(s): {bad[:max_examples]}")
+
+            unique_values, counts = indices.unique(return_counts = True)
+            if (counts > 1).any():
+                duplicated = [index for index, count in zip(unique_values.tolist(), counts.tolist()) if count > 1][:max_examples]
+                examples = [f"'{identifier}'" for identifier, index in mapping.items() if index in duplicated]
+                add_issue(f"{name}.unique", f"{len(examples)} identifier(s) share the same index (e.g. index {duplicated} used by {', '.join(examples)})")
+
+            if indices.min().item() != 0 or indices.max().item() + 1 != len(mapping):
+                count_name = "node_count" if name == "node_to_index" else "edge_count"
+                add_issue(f"{name}.contiguous", f"indices must be exactly 0..{len(mapping) - 1}, but found min={indices.min().item()} and max={indices.max().item()} for {len(mapping)} identifier(s); {count_name} would be {max(mapping.values()) + 1}")
+
+        # Metadata consistency with node_to_index 
+
+        if self.metadata is not None:
+            metadata_ids = self.metadata["id"]
+
+            if metadata_ids.duplicated().any():
+                add_issue("node_to_index.metadata_consistency", f"the 'id' column of the metadata contains {int(metadata_ids.duplicated().sum())} duplicated identifier(s).")
+
+            missing = set(self.node_to_index) - set(metadata_ids.tolist())
+            extra = set(metadata_ids.tolist()) - set(self.node_to_index)
+            if missing or extra:
+                message = "the 'id' column of the metadata and node_to_index do not match"
+                if missing:
+                    message += f"; {len(missing)} node_to_index identifier(s) missing from the metadata (e.g. {list(missing)[:max_examples]})"
+                if extra:
+                    message += f"; {len(extra)} metadata identifier(s) not in node_to_index (e.g. {list(extra)[:max_examples]})"
+                add_issue("node_to_index.metadata_consistency", message + ".")
+
+        # Identifiers used in graphindices 
+
+        if self.graphindices.dim() != 2 or self.graphindices.size(0) != 4:
+            add_issue("graphindices.shape", f"graphindices must be a tensor of shape [4, triplet_count], but got {tuple(self.graphindices.shape)}.")
+
+        if self.triplet_count > 0:
+            if node_count == 0:
+                add_issue("graphindices.nodes_known", f"node_to_index is empty but graphindices contains {self.triplet_count} triplet(s).")
+            else:
+                unknown_head = ~torch.isin(self.head_indices, known_node_indices)
+                if unknown_head.any():
+                    add_issue("graphindices.nodes_known", f"{int(unknown_head.sum())} head index(es) not present in node_to_index: {example_triplets(unknown_head)}")
+
+                unknown_tail = ~torch.isin(self.tail_indices, known_node_indices)
+                if unknown_tail.any():
+                    add_issue("graphindices.nodes_known", f"{int(unknown_tail.sum())} tail index(es) not present in node_to_index: {example_triplets(unknown_tail)}")
+
+            if edge_count == 0:
+                add_issue("graphindices.edges_known", f"edge_to_index is empty but graphindices contains {self.triplet_count} triplet(s).")
+            else:
+                unknown_edge = ~torch.isin(self.edge_indices, known_edge_indices)
+                if unknown_edge.any():
+                    add_issue("graphindices.edges_known", f"{int(unknown_edge.sum())} edge index(es) not present in edge_to_index: {example_triplets(unknown_edge)}")
+
+            if len(self.triplet_types) == 0:
+                add_issue("graphindices.triplet_types_known", f"triplet_types is empty but graphindices contains {self.triplet_count} triplet(s).")
+            else:
+                unknown_type = (self.triplets < 0) | (self.triplets >= len(self.triplet_types))
+                if unknown_type.any():
+                    add_issue("graphindices.triplet_types_known", f"{int(unknown_type.sum())} triplet type index(es) outside of 0..{len(self.triplet_types) - 1}: {example_triplets(unknown_type)}")
+
+        # Triplet type consistency
+
+        for position, triplet_type in enumerate(self.triplet_types):
+            head_type_name, edge_name, tail_type_name = triplet_type
+            try:
+                key = (
+                    self.node_type_to_index[head_type_name],
+                    self.edge_to_index[edge_name],
+                    self.node_type_to_index[tail_type_name],
+                )
+            except KeyError as error:
+                add_issue("triplet_types.resolvable", f"triplet type {position} {triplet_type} references an unknown node type or edge: {error}")
+                continue
+
+            if self.triplet_type_to_index.get(key) != position:
+                add_issue("triplet_types.resolvable", f"triplet type {position} {triplet_type} is mapped to triplet type index {self.triplet_type_to_index.get(key)} in triplet_type_to_index, expected {position}")
+
+        if self.triplet_count > 0 and node_count > 0 and edge_count > 0 and len(self.triplet_types) > 0:
+            in_range = (
+                (self.head_indices < node_count) & (self.tail_indices < node_count) &
+                (self.edge_indices < edge_count) &
+                (self.triplets >= 0) & (self.triplets < len(self.triplet_types))
+            )
+            if in_range.any():
+                head_type = self.node_types[self.head_indices[in_range]]
+                tail_type = self.node_types[self.tail_indices[in_range]]
+                edge_index = self.edge_indices[in_range]
+                row3 = self.triplets[in_range]
+
+                untyped = (head_type < 0) | (tail_type < 0)
+                if untyped.any():
+                    global_mask = torch.zeros(self.triplet_count, dtype = torch.bool, device = self.graphindices.device)
+                    global_mask[in_range] = untyped
+                    add_issue("triplet_types.consistency", f"{int(untyped.sum())} triplet(s) reference a node without a type: {example_triplets(global_mask)}")
+
+                registered = ~untyped
+                if registered.any():
+                    combos = torch.stack([head_type[registered], edge_index[registered], tail_type[registered]], dim = 1)
+                    unique_combos = combos.unique(dim = 0)
+
+                    problems = 0
+                    examples = []
+                    for combo in unique_combos:
+                        key = tuple(combo.tolist())
+                        combo_mask = (combos == torch.as_tensor(key, device = combos.device)).all(dim = 1)
+                        combo_size = int(combo_mask.sum())
+
+                        if key not in self.triplet_type_to_index:
+                            problems += combo_size
+                            if len(examples) < max_examples:
+                                examples.append(f"(head type, edge, tail type) = {key} is not registered in triplet_type_to_index for {combo_size} triplet(s)")
+                        else:
+                            expected = self.triplet_type_to_index[key]
+                            mismatched = row3[registered][combo_mask] != expected
+                            if mismatched.any():
+                                problems += int(mismatched.sum())
+                                if len(examples) < max_examples:
+                                    examples.append(f"(head type, edge, tail type) = {key} is registered as triplet type {expected}, but {int(mismatched.sum())} triplet(s) use a different row-3 index")
+
+                    if problems:
+                        example_text = "; ".join(examples)
+                        add_issue("triplet_types.consistency", f"{problems} triplet(s) inconsistent with triplet_type_to_index: {example_text}")
+
+        # Derived node type structures 
+
+        if node_count > 0:
+            if self.node_types.numel() != node_count:
+                add_issue("node_types.shape", f"node_types has {self.node_types.numel()} entry/entries for {node_count} node(s).")
+            elif (self.node_types < -1).any() or (len(self.node_type_to_index) > 0 and (self.node_types >= len(self.node_type_to_index)).any()):
+                add_issue("node_types.values", f"node_types contains value(s) outside of -1..{len(self.node_type_to_index) - 1}.")
+            else:
+                for node_type, type_index in self.node_type_to_index.items():
+                    expected_global = (self.node_types == type_index).nonzero(as_tuple = True)[0]
+                    actual_global = self.node_type_to_global.get(node_type)
+                    if actual_global is None:
+                        add_issue("node_types.consistency", f"node_type_to_global has no entry for node type {node_type!r}")
+                    elif not torch.equal(actual_global, expected_global):
+                        add_issue("node_types.consistency", f"node_type_to_global[{node_type!r}] lists {actual_global.numel()} node(s), but {expected_global.numel()} node(s) have this type")
+
+                if self.global_to_local_indices.numel() != node_count:
+                    add_issue("global_to_local_indices.shape", f"global_to_local_indices has {self.global_to_local_indices.numel()} entry/entries for {node_count} node(s).")
+                else:
+                    untyped = self.node_types < 0
+                    if (self.global_to_local_indices[untyped] != -1).any() or (self.global_to_local_indices[~untyped] < 0).any():
+                        add_issue("global_to_local_indices.values", "global_to_local_indices must be -1 for untyped nodes and a non-negative local index for typed nodes.")
+                    else:
+                        for node_type, type_index in self.node_type_to_index.items():
+                            expected_global = (self.node_types == type_index).nonzero(as_tuple = True)[0]
+                            if not torch.equal(self.global_to_local_indices[expected_global],
+                                               torch.arange(expected_global.numel(), device = self.global_to_local_indices.device)):
+                                add_issue("global_to_local_indices.values", f"the local indices are not a 0..n-1 permutation of the nodes of type {node_type!r}")
+                                break
+
+        # Split masks 
+
+        mask_sizes_ok = True
+        for name in ("train_mask", "validation_mask", "test_mask"):
+            mask = getattr(self, name)
+            if mask.numel() != self.triplet_count:
+                mask_sizes_ok = False
+                add_issue("masks.size", f"{name} has {mask.numel()} entry/entries for {self.triplet_count} triplet(s).")
+
+        if mask_sizes_ok and self.triplet_count > 0:
+            overlap = (self.train_mask & self.validation_mask) | (self.train_mask & self.test_mask) | (self.validation_mask & self.test_mask)
+            if overlap.any():
+                add_issue("masks.exclusive", f"{int(overlap.sum())} triplet(s) belong to more than one split.")
+
+        # Report
+
+        if issues:
+            report_lines = []
+            for record in issues:
+                report_lines.append("- [" + record["check"] + "] " + record["message"])
+            report = "\n".join(report_lines)
+            logging.error(f"[sanity_check] Found {len(issues)} issue(s) in the knowledge graph:\n{report}")
+            if raise_on_error:
+                raise ValueError(f"The knowledge graph sanity check found {len(issues)} issue(s):\n{report}")
+        else:
+            logging.info("[sanity_check] No issue found: node_to_index, edge_to_index and graphindices are consistent.")
+
+        return issues
 
     @classmethod
     def from_hetero_data(cls, hetero_data: HeteroData) -> "KnowledgeGraph":

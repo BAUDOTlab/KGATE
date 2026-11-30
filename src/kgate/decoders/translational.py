@@ -29,7 +29,14 @@ from torchkge.utils.dissimilarities import  l1_dissimilarity, \
                                             el2_torus_dissimilarity
 
 from ..initializers import Initializer
+from .scoring_utils import candidate_dot, candidate_distance, shared_candidates
 
+
+
+# Maximum number of elements of the temporary [batch_size, chunk, dimensions] tensors
+# created when scoring candidates in `TranslationalDecoder.inference_score`
+# (2**25 float32 elements = 128 MiB per temporary tensor).
+INFERENCE_CHUNK_ELEMENTS = 2 ** 25
 
 
 class TranslationalDecoder(Module):
@@ -263,6 +270,10 @@ class TranslationalDecoder(Module):
         
         The arguments should match the ones of the output of `inference_prepare_candidates`.
 
+        When the candidates are not scored with `torch.cdist` (see `inference_norm_p`), the
+        candidate axis is processed in chunks so that the temporary
+        [batch_size, chunk, dimensions] tensors stay within `INFERENCE_CHUNK_ELEMENTS` elements.
+
         Refer to the specific decoder for details on this function's implementation.
         
         While all arguments are given when called from the Architect class, most 
@@ -322,35 +333,87 @@ class TranslationalDecoder(Module):
             edge_embeddings_shape == 3:
                 inference_target = "edges"
         else:
-            raise ValueError("Mismatch in the shapes of the embeddings. To properly infer tails, heads or edges, the corresponding tensor must be of length 3 and the other two of length 2.")
+            raise ValueError("Mismatch in the shapes of the embeddings. To properly infer heads, tails or edges, the corresponding tensor must be of length 3 and the other two of length 2.")
 
+        # Identify which tensor holds the candidates (3-D: [B, N, D]) and the
+        # number of candidates along axis 1.
         if inference_target == "heads":
-            # Inferring heads
-            edges_extended = edge_embeddings.view(batch_size, 1, edge_embeddings.size(1))
-            tails_extended = tail_embeddings.view(batch_size, 1, edge_embeddings.size(1))
-                
-            batch_score = - self.dissimilarity(head_embeddings + edges_extended, tails_extended) 
-            return batch_score
-        
+            candidate_count = head_embeddings.shape[1]
         elif inference_target == "tails":
-            # Inferring tails
-            translated_heads = (head_embeddings + edge_embeddings).view(batch_size, 1, edge_embeddings.size(1))
-            
-            batch_score = - self.dissimilarity(translated_heads, tail_embeddings)
-            return batch_score
-        
-        elif inference_target == "edges":
-            if hasattr(self, "evaluated_projections"):
-                head_embeddings = head_embeddings.view(batch_size, -1, edge_embeddings.size(1))
-                tail_embeddings = tail_embeddings.view(batch_size, -1, edge_embeddings.size(1))
-            
+            candidate_count = tail_embeddings.shape[1]
+        else:
+            candidate_count = edge_embeddings.shape[1]
+
+        # Decoders whose dissimilarity is a plain p-norm of (head + edge - tail) can
+        # declare it with `inference_norm_p` (and `inference_norm_squared`). When the
+        # candidates are shared between the queries of the batch, the distances are then
+        # computed with `torch.cdist` (see `scoring_utils.candidate_distance`), without
+        # materializing the [batch_size, candidate_count, dimensions] difference tensor.
+        norm_p = getattr(self, "inference_norm_p", None)
+        if norm_p is not None and not hasattr(self, "evaluated_projections"):
+            if inference_target == "heads":
+                # ||candidate + edge - tail|| = ||candidate - (tail - edge)||
+                query, candidates = tail_embeddings - edge_embeddings, head_embeddings
+            elif inference_target == "tails":
+                # ||head + edge - candidate||
+                query, candidates = head_embeddings + edge_embeddings, tail_embeddings
             else:
-                head_embeddings = head_embeddings.view(batch_size, -1, head_embeddings.size(1))
-                tail_embeddings = tail_embeddings.view(batch_size, -1, tail_embeddings.size(1))
+                # ||head + candidate - tail|| = ||candidate - (tail - head)||
+                query, candidates = tail_embeddings - head_embeddings, edge_embeddings
 
-            batch_score = - self.dissimilarity(head_embeddings + edge_embeddings, tail_embeddings)
-            return batch_score
+            if shared_candidates(candidates) is not None:
+                distances = candidate_distance(query, candidates, p = norm_p)
+                if getattr(self, "inference_norm_squared", False):
+                    distances = distances ** 2
+                return - distances
 
+        # Number of candidates scored at once, so that the temporary
+        # [batch_size, chunk, dimensions] tensors stay within a fixed memory budget.
+        candidate_tensor = {"heads": head_embeddings, "tails": tail_embeddings, "edges": edge_embeddings}[inference_target]
+        inner_batch_size = max(1, INFERENCE_CHUNK_ELEMENTS // max(1, batch_size * candidate_tensor.shape[-1]))
+
+        # Fast path: candidates fit in one chunk.
+        if candidate_count <= inner_batch_size:
+            if inference_target == "heads":
+                edges_extended = edge_embeddings.view(batch_size, 1, edge_embeddings.size(1))
+                tails_extended = tail_embeddings.view(batch_size, 1, tail_embeddings.size(1))
+                return - self.dissimilarity(head_embeddings + edges_extended, tails_extended)
+            elif inference_target == "tails":
+                translated_heads = (head_embeddings + edge_embeddings).view(batch_size, 1, edge_embeddings.size(1))
+                return - self.dissimilarity(translated_heads, tail_embeddings)
+            else:  # edges
+                if hasattr(self, "evaluated_projections"):
+                    h = head_embeddings.view(batch_size, -1, edge_embeddings.size(1))
+                    t = tail_embeddings.view(batch_size, -1, edge_embeddings.size(1))
+                else:
+                    h = head_embeddings.view(batch_size, -1, head_embeddings.size(1))
+                    t = tail_embeddings.view(batch_size, -1, tail_embeddings.size(1))
+                return - self.dissimilarity(h + edge_embeddings, t)
+
+        # Chunked path: score candidates in slices along axis 1 to bound peak
+        # memory.
+        score_chunks = []
+        for start in range(0, candidate_count, inner_batch_size):
+            end = min(start + inner_batch_size, candidate_count)
+            if inference_target == "heads":
+                h = head_embeddings[:, start:end, :]
+                edges_extended = edge_embeddings.view(batch_size, 1, edge_embeddings.size(1))
+                tails_extended = tail_embeddings.view(batch_size, 1, tail_embeddings.size(1))
+                score_chunks.append(- self.dissimilarity(h + edges_extended, tails_extended))
+            elif inference_target == "tails":
+                t = tail_embeddings[:, start:end, :]
+                translated_heads = (head_embeddings + edge_embeddings).view(batch_size, 1, edge_embeddings.size(1))
+                score_chunks.append(- self.dissimilarity(translated_heads, t))
+            else:  # edges
+                e = edge_embeddings[:, start:end, :]
+                if hasattr(self, "evaluated_projections"):
+                    h = head_embeddings.view(batch_size, -1, edge_embeddings.size(1))
+                    t = tail_embeddings.view(batch_size, -1, edge_embeddings.size(1))
+                else:
+                    h = head_embeddings.view(batch_size, -1, head_embeddings.size(1))
+                    t = tail_embeddings.view(batch_size, -1, tail_embeddings.size(1))
+                score_chunks.append(- self.dissimilarity(h + e, t))
+        return torch.cat(score_chunks, dim=1)
 
 
 
@@ -398,8 +461,14 @@ class TransE(TranslationalDecoder):
         match dissimilarity_type:
             case "L1":
                 self.dissimilarity = l1_dissimilarity
+                # Used by `inference_score` to score shared candidates with `torch.cdist`
+                self.inference_norm_p = 1
+                self.inference_norm_squared = False
             case "L2":
                 self.dissimilarity = l2_dissimilarity
+                # torchkge's l2_dissimilarity is the squared L2 norm
+                self.inference_norm_p = 2
+                self.inference_norm_squared = True
             case _:
                 raise ValueError(f"TransE decoder can only use L1 or L2 dissimilarity, but got \"{dissimilarity_type}\"")
 
@@ -2345,40 +2414,32 @@ class RotatE(TranslationalDecoder):
         else:
             raise ValueError("Mismatch in the shapes of the embeddings. To properly infer tails, heads or edges, the corresponding tensor must be of length 3 and the other two of length 2.")
 
+        # The score is linear in the real and imaginary parts of the candidates: score
+        # each part with a matrix product (see `scoring_utils.candidate_dot`) instead of
+        # materializing the [batch_size, candidate_count, embedding_dimensions] products.
         if inference_target == "heads":
-            score = (real_head_embeddings * 
-                        (real_edge_embeddings * real_tail_embeddings 
-                         + imaginary_edge_embeddings * imaginary_tail_embeddings
-                        ).view(batch_size, 1, self.embedding_dimensions)
-                    + imaginary_head_embeddings * 
-                        (real_edge_embeddings * imaginary_tail_embeddings
-                        - imaginary_edge_embeddings * real_tail_embeddings
-                        ).view(batch_size, 1, self.embedding_dimensions)
-                    ).sum(dim = 2)
+            score = candidate_dot(real_edge_embeddings * real_tail_embeddings
+                                  + imaginary_edge_embeddings * imaginary_tail_embeddings,
+                                  real_head_embeddings) \
+                  + candidate_dot(real_edge_embeddings * imaginary_tail_embeddings
+                                  - imaginary_edge_embeddings * real_tail_embeddings,
+                                  imaginary_head_embeddings)
             return score
-        
         elif inference_target == "tails":
-            score = ((real_head_embeddings * real_edge_embeddings
-                        - imaginary_head_embeddings * imaginary_edge_embeddings
-                        ).view(batch_size, 1, self.embedding_dimensions)
-                    * real_tail_embeddings
-                    + (real_head_embeddings * imaginary_edge_embeddings
-                        + imaginary_head_embeddings * real_edge_embeddings
-                        ).view(batch_size, 1, self.embedding_dimensions)
-                    * imaginary_tail_embeddings
-                    ).sum(dim = 2)
+            score = candidate_dot(real_head_embeddings * real_edge_embeddings
+                                  - imaginary_head_embeddings * imaginary_edge_embeddings,
+                                  real_tail_embeddings) \
+                  + candidate_dot(real_head_embeddings * imaginary_edge_embeddings
+                                  + imaginary_head_embeddings * real_edge_embeddings,
+                                  imaginary_tail_embeddings)
             return score
-        
         elif inference_target == "edges":
-            score = ((real_head_embeddings * real_tail_embeddings
-                        + imaginary_head_embeddings * imaginary_tail_embeddings
-                        ).view(batch_size, 1, self.embedding_dimensions)
-                    * real_edge_embeddings
-                    + (real_head_embeddings * imaginary_tail_embeddings
-                        - imaginary_head_embeddings * real_tail_embeddings
-                        ).view(batch_size, 1, self.embedding_dimensions)
-                    * imaginary_edge_embeddings
-                    ).sum(dim = 2)
+            score = candidate_dot(real_head_embeddings * real_tail_embeddings
+                                  + imaginary_head_embeddings * imaginary_tail_embeddings,
+                                  real_edge_embeddings) \
+                  + candidate_dot(real_head_embeddings * imaginary_tail_embeddings
+                                  - imaginary_head_embeddings * real_tail_embeddings,
+                                  imaginary_edge_embeddings)
             return score
     
 

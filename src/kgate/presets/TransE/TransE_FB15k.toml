@@ -1,0 +1,28 @@
+# Configuration preset for the TransE decoder on the FB15k Knowledge Graph
+# according to Brodes et al. 2013
+preset_weight = 5
+
+[preprocessing]
+run_preprocessing = false
+
+[model]
+node_embedding_dimensions = 50
+edge_embedding_dimensions = 50
+
+[model.decoder]
+name = "TransE"
+
+dissimilarity = "L1"
+
+[model.normalizer]
+initial_parameters = "edge"
+
+training_parameters = "node"
+
+[model.loss]
+name = "Margin"
+
+margin = 1
+
+[optimizer.params]
+learning_rate = 0.01
