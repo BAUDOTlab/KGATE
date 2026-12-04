@@ -1,0 +1,123 @@
+# Configuration preset to be compatible with DGL-KE 0.1: https://github.com/awslabs/dgl-ke
+# Compatibility modes have the highest weight to be applied last.
+#
+# DGL-KE implements the TransE (TransE_l1, TransE_l2), TransR, RESCAL, DistMult, ComplEx, RotatE and SimplE
+# decoders. This preset sets what DGL-KE hardcodes and the defaults of its command line. The run-level defaults
+# are left to the other presets and to the user:
+#   hidden_dim = 400 (ComplEx splits it into 200 real and 200 imaginary dimensions, i.e. 200 complex dimensions
+#   in KGATE; RotatE with -de has hidden_dim complex dimensions), lr = 0.01, batch_size = 1024,
+#   neg_sample_size = 256, max_step = 80000 (training steps, not epochs:
+#   max_epochs = max_step * batch_size / number of training triplets).
+# The official example scripts use -adv, i.e. adversarial_temperature = 1.0.
+#
+# The embeddings are initialized uniformly in [-(gamma + 2) / hidden_dim, (gamma + 2) / hidden_dim] for all
+# decoders, with the default gamma = 12 (see [model.initializer]): when changing the margin of a distance
+# decoder, also change the bounds. For ComplEx, hidden_dim is the number of real columns, which KGATE's "dim"
+# scale also uses.
+#
+# Behaviours of DGL-KE that KGATE cannot reproduce:
+# - RotatE edge phases are the edge embeddings scaled by the initialization bound.
+# - The sparse Adagrad keeps one accumulator per embedding row (mean of the squared gradient), not per element.
+# - The penalty (see [model.regularizer.penalty]) also covers the nodes of the negative triplets, and, for RESCAL,
+#   the edge matrices (decoder parameters in KGATE, which penalties do not reach).
+# - Negative triplets are shared within chunks of neg_sample_size triplets, the heads and tails are corrupted on
+#   alternate batches, and the last incomplete batch is dropped.
+# - The Hinge loss in non-pairwise mode, the Logistic loss in pairwise mode, and the degree-based negative
+#   sampling (neg_deg_sample).
+preset_weight = 10
+
+[model.initializer]
+# uniform_ in [-(gamma + 2) / hidden_dim, (gamma + 2) / hidden_dim], with EMB_INIT_EPS = 2 and gamma = 12.
+# RotatE with -de uses the same bound for nodes of 2 * hidden_dim columns, i.e. half of the bound obtained here.
+random_distribution = "uniform"
+
+[model.initializer.distribution_parameters]
+low = -14.0
+high = 14.0
+scale = "dim"
+
+[model.normalizer]
+# DGL-KE never normalizes the embeddings
+initial_normalization = "None"
+
+training_normalization = "None"
+
+[model.regularizer.constraint]
+# DGL-KE never constrains the embeddings
+name = "None"
+
+[model.regularizer.penalty]
+# regularization_coef = 2e-6 times the sum of |x_i|^regularization_norm (3) over the node and edge
+# embeddings of the batch, added to the loss at each step
+name = "Lp"
+weight = 2e-6
+p = 3.0
+reduction = "sum"
+params = "all"
+
+[model.loss]
+# Default loss_genre "Logsigmoid" (the non-pairwise "Logistic" loss_genre is the same objective):
+# -log sigmoid(score) for positives, -log sigmoid(-score) for negatives,
+# each averaged over the batch, then (positive + negative) / 2. Distance decoders score gamma - distance with
+# gamma = 12 by default: this is KGATE's self-adversarial loss, whose adversarial weighting is off by default
+# (-adv not set, i.e. a temperature of 0).
+name = "SelfAdversarial"
+
+reduction = "mean"
+
+margin = 12.0
+
+adversarial_temperature = 0.0
+
+[negative_sampler]
+# Negative nodes drawn uniformly among all nodes, unfiltered
+name = "Uniform"
+
+[optimizer]
+# Hardcoded Adagrad, with an epsilon of 1e-10 (the PyTorch default)
+name = "Adagrad"
+
+[optimizer.params]
+# DGL-KE's regularization is a penalty, see [model.regularizer.penalty]
+weight_decay = 0
+
+[learning_rate_scheduler]
+name = ""
+
+[decoder_specific.TransE.model.decoder]
+# Default model_name "TransE" is TransE_l2, whose L2 norm is not squared
+dissimilarity = "L2"
+squared_l2 = false
+
+[decoder_specific.TransR.model.decoder]
+# Hardcoded L1 norm
+dissimilarity = "L1"
+
+[decoder_specific.TransR.model.initializer]
+# Projection matrices (decoder parameters): uniform_ in [-1, 1]
+decoder_random_distribution = "uniform"
+
+[decoder_specific.TransR.model.initializer.decoder_distribution_parameters]
+low = -1.0
+high = 1.0
+scale = "none"
+
+[decoder_specific.RESCAL.model.initializer]
+# Edge matrices (decoder parameters, hidden_dim² columns): the same bound as the embeddings,
+# (gamma + 2) / hidden_dim = 14 / sqrt(hidden_dim²)
+decoder_random_distribution = "uniform"
+
+[decoder_specific.RESCAL.model.initializer.decoder_distribution_parameters]
+low = -14.0
+high = 14.0
+scale = "sqrt_dim"
+
+# Semantic matching decoders have no gamma in their score: gamma only sets their initialization bound
+[decoder_specific.RESCAL.model.loss]
+margin = 0.0
+
+[decoder_specific.DistMult.model.loss]
+margin = 0.0
+
+[decoder_specific.ComplEx.model.loss]
+margin = 0.0

@@ -1,0 +1,68 @@
+# Configuration preset to be compatible with AmpliGraph 2.2 (ScoringBasedEmbeddingModel): https://github.com/Accenture/AmpliGraph
+# Compatibility modes have the highest weight to be applied last.
+#
+# AmpliGraph implements the TransE, DistMult, ComplEx, HolE and RotatE decoders. This preset sets what
+# AmpliGraph hardcodes and the defaults of compile() and fit(). The model has no default for k (the embedding
+# dimensions) or eta (the number of negative triplets per positive triplet), which are left to the other
+# presets and to the user. The other run-level defaults are:
+#   learning_rate = 0.001 (Adam), train_batch_size = 1000, max_epochs = 100
+# The 1.x-style API (ampligraph.compat) uses k = 100, eta = 2, learning_rate = 0.0005, 100 batches per epoch and
+# a truncated Xavier normal initialization (random_distribution = "truncated_xavier_normal").
+# For ComplEx and RotatE, AmpliGraph's k is the number of complex dimensions, as in KGATE.
+#
+# Behaviours of AmpliGraph that KGATE cannot reproduce:
+# - The multiclass_nll and absolute_margin losses, and the "mean" reduction (mean over the negative triplets
+#   of each positive triplet, then sum over the batch).
+# - The self_adversarial loss lets the gradient flow through the adversarial weights (KGATE's does not, as
+#   in the RotatE paper); its default margin is 3 and temperature 0.5.
+# - The LP regularizer (none unless requested; lambda = 1e-5 and p = 2 by default) penalizes the whole node
+#   and edge matrices at each batch; KGATE's penalty applies to the embeddings of the batch (closest:
+#   [model.regularizer.penalty] name = "Lp", reduction = "sum").
+# - RotatE computes its edge phases from the first k columns of its edge embeddings.
+# - Adam uses TensorFlow's epsilon of 1e-7 (PyTorch: 1e-8).
+preset_weight = 10
+
+[model.initializer]
+# glorot_uniform for the node and edge embeddings
+random_distribution = "xavier_uniform"
+
+[model.normalizer]
+# AmpliGraph never normalizes the embeddings
+initial_normalization = "None"
+
+training_normalization = "None"
+
+[model.regularizer.constraint]
+# AmpliGraph never constrains the embeddings
+name = "None"
+
+[model.regularizer.penalty]
+# No regularizer by default
+name = "None"
+
+[model.loss]
+# compile() has no default loss; the compat API uses "nll": log(1 + exp(-score)) of the positive triplets,
+# repeated eta times, plus log(1 + exp(score)) of the negative triplets, summed. This is exactly KGATE's
+# Logistic loss with the sum reduction (KGATE also repeats the positive triplets), the default reduction of
+# AmpliGraph's losses. For the "pairwise" loss, use the Margin loss with a margin of 1.
+name = "Logistic"
+
+reduction = "sum"
+
+[negative_sampler]
+# Each negative triplet corrupts either its head or its tail, chosen at random, with a node drawn uniformly
+# among all nodes, unfiltered
+name = "Uniform"
+
+[optimizer]
+name = "Adam"
+
+[optimizer.params]
+weight_decay = 0
+
+[learning_rate_scheduler]
+name = ""
+
+[decoder_specific.TransE.model.decoder]
+# Hardcoded L1 norm
+dissimilarity = "L1"

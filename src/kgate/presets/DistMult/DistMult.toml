@@ -1,0 +1,41 @@
+# Configuration preset for the DistMult decoder according to Yang et al. 2015: https://arxiv.org/abs/1412.6575
+# Entities are renormalized to unit length after each gradient step. The paper's L2 regularization (0.0001)
+# only applies to relations, so it is not translated to a weight decay.
+preset_weight = 1
+
+[model]
+node_embedding_dimensions = 100
+edge_embedding_dimensions = 100
+
+[model.decoder]
+name = "DistMult"
+
+[model.normalizer]
+initial_normalization = "L2"
+
+training_normalization = "L2"
+
+initial_parameters = "node"
+
+training_parameters = "node"
+
+[model.loss]
+name = "Margin"
+
+margin = 1
+
+reduction = "sum"
+
+[negative_sampler]
+# One corrupted head and one corrupted tail per triplet
+name = "Uniform"
+
+negative_triplet_count = 2
+
+[optimizer]
+name = "Adagrad"
+
+[optimizer.params]
+learning_rate = 0.1
+
+weight_decay = 0

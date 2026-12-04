@@ -1,0 +1,40 @@
+# Configuration preset for the TransH decoder according to Wang et al. 2014: https://ojs.aaai.org/index.php/AAAI/article/view/8870
+# The paper uses a squared L2 dissimilarity, a soft constraint ||e|| <= 1
+# on entities (approximated here by a L2 normalization of node embeddings) and a soft orthogonality
+# constraint weighted by C, which is not available in KGATE.
+preset_weight = 1
+
+[model.decoder]
+name = "TransH"
+
+# f_r(h, t) = ||h_perp + d_r - t_perp||_2^2
+squared_l2 = true
+
+[model.normalizer]
+initial_normalization = "L2"
+
+training_normalization = "L2"
+
+initial_parameters = "node"
+
+training_parameters = "node"
+
+[model.loss]
+name = "Margin"
+
+reduction = "sum"
+
+[negative_sampler]
+# The "bern" sampling strategy introduced by the paper
+name = "Bernoulli"
+
+negative_triplet_count = 1
+
+[optimizer]
+name = "SGD"
+
+[optimizer.params]
+weight_decay = 0
+
+[training]
+max_epochs = 500

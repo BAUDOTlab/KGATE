@@ -1,0 +1,39 @@
+# Configuration preset for the TransR decoder according to Lin et al. 2015: https://ojs.aaai.org/index.php/AAAI/article/view/9491
+# The paper constrains the norms of entities, relations and projected entities to be <= 1, approximated
+# here by L2 normalizations (the training normalization is also applied to the projected entities). It initializes the embeddings with TransE results, and reports both
+# "unif" and "bern" sampling ("bern" performing better).
+preset_weight = 1
+
+[model.decoder]
+name = "TransR"
+
+# f_r(h, t) = ||h_r + r - t_r||_2^2 (the graph presets use the L1 variant)
+squared_l2 = true
+
+[model.normalizer]
+initial_normalization = "L2"
+
+training_normalization = "L2"
+
+initial_parameters = "all"
+
+training_parameters = "all"
+
+[model.loss]
+name = "Margin"
+
+reduction = "sum"
+
+[negative_sampler]
+name = "Bernoulli"
+
+negative_triplet_count = 1
+
+[optimizer]
+name = "SGD"
+
+[optimizer.params]
+weight_decay = 0
+
+[training]
+max_epochs = 500

@@ -33,33 +33,56 @@ SUPPORTED_DECODERS = [
 
 SUPPORTED_LOSSES = [
     "Margin",
-    "BCE"
+    "BCE",
+    "Logistic",
+    "Reconstruction",
+    "SelfAdversarial"
 ]
 
-# Builtin KGATE regularizer functions (see `kgate.regularizers.REGULARIZER_FUNCTIONS`)
-SUPPORTED_REGULARIZERS = [
+# Builtin KGATE constraint functions (see `kgate.regularizers.CONSTRAINT_FUNCTIONS`)
+SUPPORTED_CONSTRAINTS = [
     "L1",
-    "L2"
+    "L2",
+    "L1_max",
+    "L2_max",
+    "unit_modulus"
 ]
 
-# Which parameters a regularizer can be applied to (see `kgate.modules.initialize_regularizer`)
+# Former name of SUPPORTED_CONSTRAINTS, kept for compatibility
+SUPPORTED_REGULARIZERS = SUPPORTED_CONSTRAINTS
+
+# Builtin KGATE penalties (see `kgate.regularizers.PENALTY_ORDERS`)
+SUPPORTED_PENALTIES = [
+    "L2",
+    "N3",
+    "Lp"
+]
+
+# Which parameters a constraint or penalty can be applied to (see `kgate.modules.initialize_regularizer`)
+# Targets can be combined with "+" (e.g. "node+decoder"); "all" is node, edge and decoder
+# (see `kgate.normalizers.resolve_parameter_targets`)
 SUPPORTED_REGULARIZER_PARAMS = [
     "node",
     "edge",
-    "all"
+    "all",
+    "decoder"
 ]
 
 # Builtin KGATE normalizer functions (see `kgate.normalizers.NORMALIZER_FUNCTIONS`)
 SUPPORTED_NORMALIZERS = [
     "L1",
-    "L2"
+    "L2",
+    "L1_max",
+    "L2_max",
+    "unit_modulus"
 ]
 
 # Which embeddings a normalizer can be applied to (see `kgate.modules.initialize_normalizer`)
 SUPPORTED_NORMALIZER_PARAMS = [
     "node",
     "edge",
-    "all"
+    "all",
+    "decoder"
 ]
 
 # Builtin KGATE negative samplers

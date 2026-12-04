@@ -10,6 +10,63 @@ from torch.nn.functional import normalize
 from typing import Callable, Iterable, Literal
 
 
+# Parameter targets of the normalizer and the regularizer
+PARAMETER_TARGETS = ("node", "edge", "decoder")
+
+
+def resolve_parameter_targets(selection: str) -> set[str]:
+    """
+    Resolve a parameter selection of the normalizer or the regularizer into a set of targets.
+
+    A selection is one target, or several targets joined with "+":
+    - `node`: the node embeddings
+    - `edge`: the edge embeddings
+    - `decoder`: the embedding-like parameters of the decoder (see `decoder_embedding_parameters`)
+    - `all`: the node and edge embeddings and the decoder parameters. Decoders without embedding-like
+      parameters are not affected by the `decoder` part.
+    For example, "node+decoder" or "node+edge".
+
+    Arguments
+    ---------
+    **selection** *(str)*
+    : The parameter selection.
+
+    Returns
+    -------
+    **targets** *(set of str)*
+    : The selected targets, among "node", "edge" and "decoder".
+
+    Raises
+    ------
+    **ValueError**
+    : The selection contains an unknown target.
+    """
+    targets = set()
+    for target in str(selection).split("+"):
+        target = target.strip()
+        if target == "all":
+            targets |= set(PARAMETER_TARGETS)
+        elif target in PARAMETER_TARGETS:
+            targets.add(target)
+        else:
+            raise ValueError(f"Unknown parameter target \"{target}\" in \"{selection}\". The targets are "
+                             f"node, edge, decoder and all (all three), joined with \"+\".")
+    return targets
+
+
+def decoder_embedding_parameters(decoder) -> list[Parameter]:
+    """
+    The embedding-like parameters of a decoder, i.e. the parameters the `decoder` target of the
+    normalizer and the regularizer applies to.
+
+    Decoders declare them with an `embedding_parameters()` method (e.g. the TransH normal vectors,
+    the TransD projection vectors). Decoders without this method have none.
+    """
+    if decoder is None or not hasattr(decoder, "embedding_parameters"):
+        return []
+    return list(decoder.embedding_parameters())
+
+
 class Normalizer:
     """
     Normalizer for KGATE.
@@ -46,8 +103,9 @@ class Normalizer:
                 *,
                 initial_normalization: Callable[[Tensor], Tensor] = None,
                 training_normalization: Callable[[Tensor], Tensor] = lambda x: x,
-                initial_targets: Literal["node", "edge", "all"] = "all",
-                training_targets: Literal["node", "edge", "all"] = "all"):
+                initial_targets: str = "all",
+                training_targets: str = "all",
+                decoder_parameters: Iterable[Parameter] = ()):
         if not callable(training_normalization):
             raise TypeError(f"The normalizer functions must be callable, but got {type(training_normalization)}.")
         
@@ -56,16 +114,26 @@ class Normalizer:
 
         self.initial_targets = initial_targets
         self.training_targets = training_targets
+        # Validate the selections early
+        resolve_parameter_targets(initial_targets)
+        resolve_parameter_targets(training_targets)
+
+        self.decoder_parameters: list[Parameter] = list(decoder_parameters)
 
     @property
     def nodes(self) -> bool:
         """Whether the normalizer targets the nodes during the training."""
-        return self.training_targets in ["node", "all"]
+        return "node" in resolve_parameter_targets(self.training_targets)
     
     @property
     def edges(self) -> bool:
         """Whether the normalizer targets the edges during the training."""
-        return self.training_targets in ["edge", "all"]
+        return "edge" in resolve_parameter_targets(self.training_targets)
+
+    @property
+    def decoder(self) -> bool:
+        """Whether the normalizer targets the decoder parameters during the training."""
+        return "decoder" in resolve_parameter_targets(self.training_targets)
 
     def __call__(self,
                  *,
@@ -108,9 +176,14 @@ class Normalizer:
     def normalize(self, 
                     node_embeddings: Parameter | Iterable[Parameter],
                     edge_embeddings: Parameter,
-                    mode: Literal["initial","training"] = "training"
+                    mode: Literal["initial","training"] = "training",
+                    *,
+                    graph: bool = True
                     ) -> tuple[Parameter | Iterable[Parameter], Parameter]:
-        """Apply the training normalizer function to the training targets.
+        """Apply the initial or training normalizer function to its targets, in place.
+
+        The decoder parameters (`decoder` target) are the ones given as `decoder_parameters`
+        when the normalizer was created.
         
         Arguments
         ---------
@@ -123,6 +196,10 @@ class Normalizer:
 
         **mode** *("initial" or "training", defaults to "training")
         The mode to consider for full-graph normalisation: either on the initial targets, or the training targets.
+
+        **graph** *(bool, defaults to True, keyword-only)*
+        : Whether to normalize the node and edge embeddings. If False, only the decoder parameters
+        : are normalized (when an encoder normalizes the node and edge embeddings in the forward pass).
 
         Returns
         -------
@@ -137,13 +214,17 @@ class Normalizer:
             case "initial":
                 targets = self.initial_targets
                 normal_func = self.initial_normalization
-                
-        if targets in ["node", "all"]:
+
+        targets = resolve_parameter_targets(targets)
+        if graph and "node" in targets:
             node_parameters = [node_embeddings] if isinstance(node_embeddings, Parameter) else list(node_embeddings)
             for node_embedding in node_parameters:
                 node_embedding.data = normal_func(node_embedding.data)
-        if targets in ["edge", "all"]:
+        if graph and "edge" in targets:
             edge_embeddings.data = normal_func(edge_embeddings.data)
+        if "decoder" in targets:
+            for parameter in self.decoder_parameters:
+                parameter.data = normal_func(parameter.data)
 
         return node_embeddings, edge_embeddings
 
@@ -245,8 +326,75 @@ def normalize_embeddings(embedding: Tensor,
     return normalized
 
 
+def l1_max_normalize(x: Tensor) -> Tensor:
+    """
+    Row-wise projection onto the L1 unit ball: rows of L1 norm greater than 1 are scaled down to a
+    norm of 1, the others are left unchanged.
+
+    Arguments
+    ---------
+    **x** *(torch.Tensor, shape: [count, dimensions])*
+    : The tensor to project.
+
+    Returns
+    -------
+    **x** *(torch.Tensor, shape: [count, dimensions])*
+    : The tensor with each row of L1 norm at most 1.
+    """
+    return x / x.norm(p = 1, dim = 1, keepdim = True).clamp(min = 1.0)
+
+
+def l2_max_normalize(x: Tensor) -> Tensor:
+    """
+    Row-wise projection onto the L2 unit ball: rows of L2 norm greater than 1 are scaled down to a
+    norm of 1, the others are left unchanged.
+
+    Arguments
+    ---------
+    **x** *(torch.Tensor, shape: [count, dimensions])*
+    : The tensor to project.
+
+    Returns
+    -------
+    **x** *(torch.Tensor, shape: [count, dimensions])*
+    : The tensor with each row of L2 norm at most 1.
+    """
+    return x / x.norm(p = 2, dim = 1, keepdim = True).clamp(min = 1.0)
+
+
+def unit_modulus_normalize(x: Tensor) -> Tensor:
+    """
+    Element-wise complex normalization of a [real part | imaginary part] tensor: each complex
+    coordinate is divided by its modulus, so it becomes a pure rotation.
+
+    Arguments
+    ---------
+    **x** *(torch.Tensor, shape: [count, 2 * dimensions])*
+    : The tensor to normalize, with the real parts in the first half of each row and the
+    : imaginary parts in the second half.
+
+    Returns
+    -------
+    **x** *(torch.Tensor, shape: [count, 2 * dimensions])*
+    : The tensor with each complex coordinate of modulus 1.
+
+    Raises
+    ------
+    **ValueError**
+    : The tensor has an odd number of columns.
+    """
+    if x.shape[-1] % 2 != 0:
+        raise ValueError(f"unit_modulus normalization needs an even number of columns ([real | imaginary]), but got {x.shape[-1]}.")
+    real, imaginary = torch.tensor_split(x, 2, dim = -1)
+    modulus = torch.sqrt(real ** 2 + imaginary ** 2).clamp(min = 1e-12)
+    return torch.cat((real / modulus, imaginary / modulus), dim = -1)
+
+
 # The normalizer functions, indexed by the name used in the configuration.
 NORMALIZER_FUNCTIONS: dict[str, Callable[[Tensor], Tensor]] = {
     "L1": l1_normalize,
     "L2": l2_normalize,
+    "L1_max": l1_max_normalize,
+    "L2_max": l2_max_normalize,
+    "unit_modulus": unit_modulus_normalize,
 }

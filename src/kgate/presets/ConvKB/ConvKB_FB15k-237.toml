@@ -1,0 +1,17 @@
+# Configuration preset for the ConvKB decoder on the FB15k-237 Knowledge Graph according to Nguyen et al. 2018: https://aclanthology.org/N18-2053/
+preset_weight = 5
+
+[preprocessing]
+run_preprocessing = false
+
+[model]
+node_embedding_dimensions = 100
+edge_embedding_dimensions = 100
+
+[model.decoder]
+name = "ConvKB"
+
+filter_count = 50
+
+[optimizer.params]
+learning_rate = 5e-06

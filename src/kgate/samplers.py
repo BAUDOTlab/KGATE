@@ -806,7 +806,7 @@ class MixedNegativeSampler(NegativeSampler):
         
     def corrupt_batch(  self,
                         batch: Tensor,
-                        negative_triplet_count: int = 1):
+                        negative_triplet_count: int | None = None):
         """
         For each true triplet, produce `negative_triplet_count` corrupted ones from the 
         Uniform sampler, the Bernoulli sampler and the Positional sampler. If `heads` and `tails` are 
@@ -819,8 +819,9 @@ class MixedNegativeSampler(NegativeSampler):
         : Tensor containing the integer key of heads, tails, edges and triplets of the edges in the current batch.
         : Here, batch_size is batch.shape[1].
         
-        **negative_triplet_count** *(int, optional, default to 1)*
-        : Number of negative samples to create from each triplet.
+        **negative_triplet_count** *(int, optional)*
+        : Number of negative samples to create from each triplet with the Uniform and Bernoulli samplers.
+        : Defaults to the sampler's `negative_triplet_count`.
 
         Returns
         -------

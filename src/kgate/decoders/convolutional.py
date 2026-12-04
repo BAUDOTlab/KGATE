@@ -644,7 +644,7 @@ class ConvE(ConvolutionalDecoder):
             square_dimension = int(embedding_dimensions ** 0.5)
             for candidate in range(square_dimension, 0, -1):
                 if embedding_dimensions % candidate == 0:
-                    embedding_shape1 = candidate
+                    first_embedding_shape = candidate
                     break
             else:
                 first_embedding_shape = embedding_dimensions  # fallback: 1D

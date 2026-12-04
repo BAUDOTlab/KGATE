@@ -1,14 +1,147 @@
-# Configuration preset to be compatible with TorchKGE
-# Compatibility modes have the highest weight to be applied last
+# Configuration preset to be compatible with TorchKGE 0.17.7: https://github.com/torchkge-team/torchkge
+# Compatibility modes have the highest weight to be applied last.
+#
+# This preset sets what TorchKGE hardcodes. TorchKGE has no default for the optimizer, learning rate, margin,
+# embedding dimensions, batch size or number of epochs: they are always given by the user, so they are left
+# to the other presets and to the user.
+#
+# TorchKGE's losses are MarginLoss (KGATE's Margin), BinaryCrossEntropyLoss (BCE) and LogisticLoss (Logistic).
+# Like KGATE, it initializes the TransR projection
+# matrices and the RESCAL edge matrices with a Xavier distribution computed on the flattened
+# (edge_count, d * d) table.
+#
+# Behaviours of TorchKGE that KGATE cannot reproduce:
+# - The training triplets are not shuffled, and the negative triplets of a whole epoch are drawn at its start.
+# - TransH projects the edge vectors on their hyperplanes after each epoch.
+# - ConvKB layers keep the PyTorch default initialization.
 preset_weight = 10
-[model.normalization]
-initial_normalization = "L2"
 
-training_normalization = "L2"
+[model.decoder]
+# torchkge.utils.dissimilarities.l2_dissimilarity is the squared L2 norm
+squared_l2 = true
 
+[model.initializer]
+# All embeddings are initialized with xavier_uniform_ (torchkge.utils.modeling.init_embedding)
+random_distribution = "xavier_uniform"
+
+[model.normalizer]
+# The normalization is decoder-specific (see below). TorchKGE models L2-normalize the head and tail
+# embeddings inside their scoring function, which is what the training normalizer does when an encoder is
+# used (without an encoder, it renormalizes the embeddings in place at the start of each epoch).
+initial_normalization = "None"
+
+training_normalization = "None"
+
+[model.regularizer.constraint]
+# Model.normalize_parameters() is called by the Trainer at the end of each epoch: this is the constraint
+# of the KGATE regularizer (decoder-specific, see below) with the epoch frequency.
+name = "None"
+
+frequency = "epoch"
+
+[model.regularizer.penalty]
+# TorchKGE has no penalty
+name = "None"
 
 [model.loss]
+# All TorchKGE losses (MarginLoss, BinaryCrossEntropyLoss, LogisticLoss) hardcode reduction="sum".
+# MarginLoss has no default margin.
 reduction = "sum"
 
-[optimizer.parmas]
+[negative_sampler]
+# The Trainer uses sampling_type="bern" by default ("unif" is the alternative), and hardcodes one negative
+# triplet per positive triplet (corrupt_kg is called with n_neg=1). Like KGATE's samplers, TorchKGE's
+# Uniform and Bernoulli samplers never draw the node 0, and do not filter out true triplets.
+name = "Bernoulli"
+
+negative_triplet_count = 1
+
+[optimizer.params]
+# TorchKGE has no weight decay or regularization term
 weight_decay = 0
+
+[learning_rate_scheduler]
+# TorchKGE has no learning rate scheduler
+name = ""
+
+# Decoder-specific behaviour, from each model's __init__, scoring_function and normalize_parameters.
+# ComplEx and ConvKB are never normalized (the global values above). RotatE and ConvE are not in TorchKGE.
+
+[decoder_specific.TransE.model.normalizer]
+# Node and edge embeddings normalized at initialization, h and t normalized in the scoring function
+initial_normalization = "L2"
+initial_parameters = "all"
+training_normalization = "L2"
+training_parameters = "node"
+
+[decoder_specific.TransE.model.regularizer.constraint]
+# Node embeddings normalized at the end of each epoch
+name = "L2"
+params = "node"
+
+[decoder_specific.TransH.model.normalizer]
+# Node embeddings and hyperplane normal vectors (decoder parameters) normalized at initialization, in the
+# scoring function and after each epoch
+initial_normalization = "L2"
+initial_parameters = "node+decoder"
+training_normalization = "L2"
+training_parameters = "node+decoder"
+
+[decoder_specific.TransH.model.regularizer.constraint]
+name = "L2"
+params = "node+decoder"
+
+[decoder_specific.TransR.model.decoder]
+# Hardcoded in TorchKGE's TransR
+dissimilarity = "L2"
+
+[decoder_specific.TransR.model.normalizer]
+# Node and edge embeddings normalized at initialization and after each epoch. TorchKGE also normalizes h and
+# t before their projection, but not the projected embeddings: the training normalizer is left out because
+# KGATE's TransR applies it to the projected embeddings.
+initial_normalization = "L2"
+initial_parameters = "all"
+
+[decoder_specific.TransR.model.regularizer.constraint]
+name = "L2"
+params = "all"
+
+[decoder_specific.TransD.model.normalizer]
+# Node and edge embeddings and their projection vectors (decoder parameters) normalized at initialization,
+# in the scoring function and after each epoch
+initial_normalization = "L2"
+initial_parameters = "all"
+training_normalization = "L2"
+training_parameters = "all"
+
+[decoder_specific.TransD.model.regularizer.constraint]
+name = "L2"
+params = "all"
+
+[decoder_specific.TorusE.model.normalizer]
+# TorusE takes the fractional part of the embeddings (projection on the torus) instead of normalizing them,
+# which KGATE's TorusE decoder does itself.
+initial_normalization = "None"
+training_normalization = "None"
+
+[decoder_specific.RESCAL.model.normalizer]
+# Node embeddings normalized at initialization, in the scoring function and after each epoch.
+# The relation matrices are never normalized.
+initial_normalization = "L2"
+initial_parameters = "node"
+training_normalization = "L2"
+training_parameters = "node"
+
+[decoder_specific.RESCAL.model.regularizer.constraint]
+name = "L2"
+params = "node"
+
+[decoder_specific.DistMult.model.normalizer]
+initial_normalization = "L2"
+initial_parameters = "node"
+training_normalization = "L2"
+training_parameters = "node"
+
+[decoder_specific.DistMult.model.regularizer.constraint]
+name = "L2"
+params = "node"

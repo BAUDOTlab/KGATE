@@ -10,6 +10,8 @@ Modifications and additional functionalities added by Benjamin Loire <benjamin.l
 The modifications are licensed under the BSD license according to the source license.
 
 """
+from typing import Literal
+
 import torch
 from torch import matmul, Tensor, nn, tensor_split
 from torch.nn.functional import normalize
@@ -290,10 +292,27 @@ class RESCAL(BilinearDecoder):
                 node_count: int,
                 edge_count: int,
                 embedding_dimensions: int,
-                device: torch.device):
-        """
+                device: torch.device,
+                initializer: Initializer | None = None):
+        r"""
         Implementation of RESCAL model detailed in the paper referenced below. In the original paper, optimization
         is done using Alternating Least Squares (ALS). Here we use iterative gradient descent optimization.
+
+        RESCAL factorizes the adjacency tensor X of the knowledge graph, where ``X[i, j, k] = 1`` if the triplet
+        (node i, edge k, node j) exists and 0 otherwise (closed-world assumption). Each slice X_k is approximated by
+        ``A R_k A^T``, with A the node embeddings (one row per node) and R_k a full matrix per edge type, so that the
+        score of a triplet is ``a_i^T R_k a_j``. The paper minimizes the regularized squared reconstruction error:
+
+        .. math::
+            f(A, R) = \frac{1}{2} \sum_k \| X_k - A R_k A^T \|_F^2
+                    + \frac{\lambda}{2} \left( \|A\|_F^2 + \sum_k \|R_k\|_F^2 \right)
+
+        The reconstruction term is implemented by `reconstruction_loss` (selected with the `Reconstruction`
+        loss): it is a sampled version of the Frobenius norm, where the positive triplets are the non-zero
+        entries of X and the negative triplets are a sample of its zero entries (the full tensor has
+        ``node_count^2 * edge_count`` entries). The regularization term is the optimizer weight decay
+        (`[optimizer.params] weight_decay` = λ), whose gradient ``λ θ`` is exactly the gradient of
+        ``λ/2 ||θ||^2`` for the node embeddings and edge matrices.
 
         This class inherits from the BilinearDecoder interface, whose interface methods it implements.
 
@@ -348,8 +367,11 @@ class RESCAL(BilinearDecoder):
         self.edge_count = edge_count
         self.embedding_dimensions = embedding_dimensions
 
-        initializer = Initializer()
-        self.edge_embeddings_matrix = initializer.initialize_embedding(self.edge_count, self.embedding_dimensions * self.embedding_dimensions, device=device)
+        initializer = initializer or Initializer()
+        self.edge_embeddings_matrix = initializer.initialize_embedding(self.edge_count,
+                                                                       self.embedding_dimensions * self.embedding_dimensions,
+                                                                       device = device,
+                                                                       target = "decoder")
 
 
     def score(  self,
@@ -396,10 +418,57 @@ class RESCAL(BilinearDecoder):
         (see `Architect.scoring_function`).
         
         """
-        edge_embeddings = self.edge_embeddings_matrix.data[edge_indices].view(-1, self.embedding_dimensions, self.embedding_dimensions)
+        # The edge matrices must not be detached (`.data`), otherwise they are never trained
+        edge_embeddings = self.edge_embeddings_matrix[edge_indices].view(-1, self.embedding_dimensions, self.embedding_dimensions)
         head_edge_embeddings = matmul(head_embeddings.view(-1, 1, self.embedding_dimensions), edge_embeddings)
         
         return (head_edge_embeddings.view(-1, self.embedding_dimensions) * tail_embeddings).sum(dim = 1)
+
+
+    def reconstruction_loss(self,
+                            positive_scores: Tensor,
+                            negative_scores: Tensor,
+                            reduction: Literal["sum", "mean"] = "sum"
+                            ) -> Tensor:
+        """
+        Squared reconstruction error of the RESCAL paper, ``1/2 sum_k ||X_k - A R_k A^T||_F^2``,
+        estimated on a batch.
+
+        The positive triplets are entries of the adjacency tensor equal to 1, and the negative
+        triplets are (sampled) entries equal to 0, so that the error of each triplet is
+        ``(score - 1)^2`` for positives and ``score^2`` for negatives.
+
+        Selected in the configuration with `[model.loss] name = "Reconstruction"`. The L2
+        regularization of the paper is given by the optimizer weight decay (see the class documentation).
+
+        Arguments
+        ---------
+
+        **positive_scores** *(torch.Tensor, dtype: torch.float, shape: [batch_size * negative_triplet_count])*
+        : Scores of the positive triplets, repeated by the Architect to match the negative scores.
+
+        **negative_scores** *(torch.Tensor, dtype: torch.float, shape: [batch_size * negative_triplet_count])*
+        : Scores of the negative triplets.
+
+        **reduction** *(Literal["sum", "mean"], default to "sum")*
+        : `sum` gives the paper's loss on the batch, `mean` divides it by the number of scored entries.
+
+        Returns
+        -------
+
+        **loss** *(torch.Tensor, dtype: torch.float, shape: [])*
+        : The reconstruction error of the batch.
+
+        """
+        squared_errors = torch.cat(((positive_scores - 1) ** 2, negative_scores ** 2))
+
+        match reduction:
+            case "sum":
+                return 0.5 * squared_errors.sum()
+            case "mean":
+                return 0.5 * squared_errors.mean()
+            case _:
+                raise ValueError(f"The reduction must be either \"sum\" or \"mean\", but got \"{reduction}\"")
     
     
     def normalize_parameters(self,

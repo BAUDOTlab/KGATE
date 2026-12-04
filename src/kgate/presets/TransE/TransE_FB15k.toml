@@ -1,5 +1,5 @@
-# Configuration preset for the TransE decoder on the FB15k Knowledge Graph
-# according to Brodes et al. 2013
+# Configuration preset for the TransE decoder on the FB15k Knowledge Graph according to Bordes et al. 2013: https://papers.nips.cc/paper/2013/hash/1cecc7a77928ca8133fa24680a88d2f9-Abstract.html
+# The minibatch size is not reported in the paper.
 preset_weight = 5
 
 [preprocessing]
@@ -14,14 +14,7 @@ name = "TransE"
 
 dissimilarity = "L1"
 
-[model.normalizer]
-initial_parameters = "edge"
-
-training_parameters = "node"
-
 [model.loss]
-name = "Margin"
-
 margin = 1
 
 [optimizer.params]

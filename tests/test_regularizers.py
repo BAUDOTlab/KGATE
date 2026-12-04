@@ -15,15 +15,15 @@ import torch.nn as nn
 from kgate.architect import Architect
 from kgate.config import Configuration
 from kgate.modules import initialize_regularizer
-from kgate.regularizers import REGULARIZER_FUNCTIONS, Regularizer, l1_normalize, l2_normalize
+from kgate.regularizers import CONSTRAINT_FUNCTIONS, REGULARIZER_FUNCTIONS, Constraint, Regularizer, l1_normalize, l2_normalize
 
 
-class TestRegularizer:
+class TestConstraint:
     def test_l2_applies_in_place(self):
         param = nn.Parameter(torch.randn(5, 8))
         original = param
-        regularizer = Regularizer(params=[param], func=l2_normalize)
-        regularizer()
+        constraint = Constraint(params=[param], func=l2_normalize)
+        constraint()
         # In place: the parameter object is preserved, so the optimizer keeps
         # its references to the same parameters
         assert param is original
@@ -32,52 +32,54 @@ class TestRegularizer:
 
     def test_l1_applies_in_place(self):
         param = nn.Parameter(torch.tensor([[3.0, 4.0], [1.0, 1.0]]))
-        regularizer = Regularizer(params=[param], func=l1_normalize)
-        regularizer()
+        constraint = Constraint(params=[param], func=l1_normalize)
+        constraint()
         torch.testing.assert_close(torch.norm(param.data, p=1, dim=1), torch.ones(2))
         torch.testing.assert_close(param.data[0], torch.tensor([3.0 / 7.0, 4.0 / 7.0]))
 
     def test_custom_function(self):
         param = nn.Parameter(torch.ones(3, 4))
-        regularizer = Regularizer(params=[param], func=lambda x: x * 0.5)
-        regularizer()
+        constraint = Constraint(params=[param], func=lambda x: x * 0.5)
+        constraint()
         torch.testing.assert_close(param.data, torch.full_like(param.data, 0.5))
 
     def test_multiple_params(self):
         params = [nn.Parameter(torch.randn(3, 4)), nn.Parameter(torch.randn(2, 4))]
-        regularizer = Regularizer(params=params, func=l2_normalize)
-        regularizer()
+        constraint = Constraint(params=params, func=l2_normalize)
+        constraint()
         for param in params:
             torch.testing.assert_close(torch.norm(param.data, dim=1), torch.ones(param.data.shape[0]))
 
     def test_empty_params(self):
-        regularizer = Regularizer(params=[], func=l2_normalize)
-        regularizer()  # no error
+        constraint = Constraint(params=[], func=l2_normalize)
+        constraint()  # no error
 
     def test_non_callable_function_raises(self):
         with pytest.raises(TypeError):
-            Regularizer(params=[nn.Parameter(torch.ones(1, 2))], func="L2")
+            Constraint(params=[nn.Parameter(torch.ones(1, 2))], func="L2")
 
     def test_non_parameter_raises(self):
         with pytest.raises(TypeError):
-            Regularizer(params=[torch.ones(3, 4)], func=l2_normalize)
+            Constraint(params=[torch.ones(3, 4)], func=l2_normalize)
 
     def test_properties(self):
         param = nn.Parameter(torch.randn(2, 3))
         func = l2_normalize
-        regularizer = Regularizer(params=[param], func=func)
-        assert regularizer.params == [param]
-        assert regularizer.func is func
+        constraint = Constraint(params=[param], func=func)
+        assert constraint.params == [param]
+        assert constraint.func is func
 
     def test_repr(self):
-        regularizer = Regularizer(params=[nn.Parameter(torch.randn(2, 3))], func=l2_normalize)
-        assert "Regularizer" in repr(regularizer)
-        assert "l2_normalize" in repr(regularizer)
+        constraint = Constraint(params=[nn.Parameter(torch.randn(2, 3))], func=l2_normalize)
+        assert "Constraint" in repr(constraint)
+        assert "l2_normalize" in repr(constraint)
 
 
 class TestBuiltinFunctions:
     def test_registered_functions(self):
-        assert set(REGULARIZER_FUNCTIONS) == {"L1", "L2"}
+        assert set(CONSTRAINT_FUNCTIONS) == {"L1", "L2", "L1_max", "L2_max", "unit_modulus"}
+        # Former name
+        assert REGULARIZER_FUNCTIONS is CONSTRAINT_FUNCTIONS
 
     def test_l2_matches_decoder_behavior(self):
         # This must be the same operation the TransE, RESCAL and DistMult

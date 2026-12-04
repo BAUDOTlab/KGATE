@@ -1,13 +1,39 @@
-# Configuration preset for the TransE decoder according to Brodes et al. 2013
+# Configuration preset for the TransE decoder according to Bordes et al. 2013: https://papers.nips.cc/paper/2013/hash/1cecc7a77928ca8133fa24680a88d2f9-Abstract.html
+# Entities are L2-normalized at each iteration, relations only at initialization.
 preset_weight = 1
 
 [model.decoder]
 name = "TransE"
 
+# The paper's dissimilarity is the L1 or L2 norm of h + l - t, not squared
+squared_l2 = false
+
 [model.normalizer]
+initial_normalization = "L2"
+
+training_normalization = "L2"
+
 initial_parameters = "edge"
 
 training_parameters = "node"
 
 [model.loss]
 name = "Margin"
+
+reduction = "sum"
+
+[negative_sampler]
+# Head or tail replaced uniformly at random, a single corrupted triplet per triplet
+name = "Uniform"
+
+negative_triplet_count = 1
+
+[optimizer]
+name = "SGD"
+
+[optimizer.params]
+# No regularization besides the norm constraints
+weight_decay = 0
+
+[training]
+max_epochs = 1000

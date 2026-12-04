@@ -78,20 +78,113 @@ class TestPermuteTails:
         })
         return KnowledgeGraph(dataframe=df, metadata=metadata)
 
-    def test_multi_type_existing_combinations(self):
-        # A seed whose shuffle keeps every head inside its original tail type
-        kg = self._make_multi_type_kg()
-        random.seed(9)  # safe shuffle [4, 5, 6, 7]
-        result = permute_tails(kg, "E1", preserve_node_degree=True)
-        assert result is kg
-        assert (result.graphindices[3] >= 0).all()
-        assert (result.graphindices[3] < len(result.triplet_types)).all()
+    def test_multi_type_keeps_schema(self):
+        # Tails are shuffled within each triplet type: (A,E1,B) tails stay B nodes,
+        # (C,E1,D) tails stay D nodes, and no triplet type is created.
+        for seed in range(10):
+            kg = self._make_multi_type_kg()
+            original_types = kg.graphindices[3].clone()
+            original_tail_types = kg.node_types[kg.tail_indices].clone()
+            permute_tails(kg, "E1", preserve_node_degree=True, seed=seed)
+            assert kg.triplet_types == [("A", "E1", "B"), ("C", "E1", "D")]
+            torch.testing.assert_close(kg.graphindices[3], original_types)
+            torch.testing.assert_close(kg.node_types[kg.tail_indices], original_tail_types)
+            assert kg.sanity_check() == []
 
-    def test_multi_type_new_combination_off_by_one(self):
-        kg = self._make_multi_type_kg()
-        assert kg.triplet_types == [("A", "E1", "B"), ("C", "E1", "D")]
-        random.seed(0)  # shuffle [6, 4, 5, 7] -> creates (A,E1,D) and (C,E1,B)
-        result = permute_tails(kg, "E1", preserve_node_degree=True)
-        # All triplet type indices must stay within the valid range
-        assert (result.graphindices[3] >= 0).all()
-        assert (result.graphindices[3] < len(result.triplet_types)).all()
+    def test_random_control_respects_tail_type(self):
+        for seed in range(10):
+            kg = self._make_multi_type_kg()
+            original_tail_types = kg.node_types[kg.tail_indices].clone()
+            permute_tails(kg, "E1", preserve_node_degree=False, seed=seed)
+            torch.testing.assert_close(kg.node_types[kg.tail_indices], original_tail_types)
+            assert kg.sanity_check() == []
+
+
+def _split_kg(seed=0):
+    """Dense single-type KG (one edge type) with a train / validation / test split."""
+    rows = [{"head": f"n{i}", "tail": f"n{(i + k) % 12}", "edge": "E1"} for i in range(12) for k in (1, 2, 5)]
+    rows += [{"head": f"n{i}", "tail": f"n{(i + 3) % 12}", "edge": "E2"} for i in range(12)]
+    kg = KnowledgeGraph(dataframe=pd.DataFrame(rows))
+    torch.manual_seed(seed)
+    kg.generate_masks(split_proportions=(0.6, 0.2, 0.2))
+    return kg
+
+
+class TestPermutationExperiment:
+    """The guarantees needed for the node degree permutation experiment."""
+
+    @pytest.mark.parametrize("preserve", [True, False])
+    def test_only_training_triplets_are_permuted(self, preserve):
+        kg = _split_kg()
+        original = kg.graphindices.clone()
+        permute_tails(kg, "E1", preserve_node_degree=preserve, seed=0)
+        evaluated = ~kg.train_mask
+        # Validation and test triplets stay the true ones
+        torch.testing.assert_close(kg.graphindices[:, evaluated], original[:, evaluated])
+        # Heads, edges and triplet types are never modified
+        torch.testing.assert_close(kg.graphindices[[0, 2, 3]], original[[0, 2, 3]])
+        # Only E1 is permuted
+        e2 = kg.edge_indices == kg.edge_to_index["E2"]
+        torch.testing.assert_close(kg.tail_indices[e2], original[1, e2])
+
+    def test_degree_preserved_on_training_triplets(self):
+        kg = _split_kg()
+        e1_train = kg.train_mask & (kg.edge_indices == kg.edge_to_index["E1"])
+        heads_before = Counter(kg.head_indices[e1_train].tolist())
+        tails_before = Counter(kg.tail_indices[e1_train].tolist())
+        permute_tails(kg, "E1", seed=0)
+        assert Counter(kg.head_indices[e1_train].tolist()) == heads_before
+        assert Counter(kg.tail_indices[e1_train].tolist()) == tails_before
+        # The permutation actually changes the graph
+        assert (kg.tail_indices[e1_train] != _split_kg().tail_indices[e1_train]).any()
+
+    @pytest.mark.parametrize("preserve", [True, False])
+    def test_no_leakage_self_loops_or_duplicates(self, preserve):
+        for seed in range(10):
+            kg = _split_kg(seed)
+            permute_tails(kg, "E1", preserve_node_degree=preserve, seed=seed)
+            e1 = kg.edge_indices == kg.edge_to_index["E1"]
+            train_pairs = list(zip(kg.head_indices[e1 & kg.train_mask].tolist(),
+                                   kg.tail_indices[e1 & kg.train_mask].tolist()))
+            held_out = set(zip(kg.head_indices[e1 & ~kg.train_mask].tolist(),
+                               kg.tail_indices[e1 & ~kg.train_mask].tolist()))
+            assert not any(h == t for h, t in train_pairs)
+            assert not held_out & set(train_pairs), "a validation/test triplet leaked into training"
+            assert len(set(train_pairs)) == len(train_pairs)
+
+    def test_single_type_triplet_types_stay_consistent(self):
+        # The triplet type of E2 is not 0: it must not be overwritten
+        kg = _split_kg()
+        permute_tails(kg, "E2", seed=0)
+        assert kg.sanity_check() == []
+
+    def test_seed_is_reproducible(self):
+        first, second = _split_kg(), _split_kg()
+        permute_tails(first, "E1", seed=3)
+        permute_tails(second, "E1", seed=3)
+        torch.testing.assert_close(first.graphindices, second.graphindices)
+
+    def test_explicit_mask(self):
+        kg = _split_kg()
+        original = kg.graphindices.clone()
+        mask = torch.zeros(kg.triplet_count, dtype=torch.bool)
+        permute_tails(kg, "E1", mask=mask, seed=0)
+        torch.testing.assert_close(kg.graphindices, original)
+
+    def test_caches_are_cleared(self):
+        kg = _split_kg()
+        kg.__dict__["_device_tensor_cache"] = {"stale": True}
+        permute_tails(kg, "E1", seed=0)
+        assert "_device_tensor_cache" not in kg.__dict__
+
+    def test_unknown_edge_raises(self):
+        with pytest.raises(ValueError, match="E9"):
+            permute_tails(_split_kg(), "E9")
+
+    def test_permute_edges(self):
+        from kgate.data_leakage import permute_edges
+        kg = _split_kg()
+        original = kg.graphindices.clone()
+        permute_edges(kg, ["E1", "E2"], seed=0)
+        assert (kg.tail_indices[kg.train_mask] != original[1, kg.train_mask]).any()
+        torch.testing.assert_close(kg.graphindices[:, ~kg.train_mask], original[:, ~kg.train_mask])

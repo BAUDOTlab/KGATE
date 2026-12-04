@@ -1,0 +1,18 @@
+# Configuration preset for the DistMult decoder on the FB15k Knowledge Graph according to Yang et al. 2015: https://arxiv.org/abs/1412.6575
+# The training triplets are split into 10 minibatches per epoch.
+preset_weight = 5
+
+[preprocessing]
+run_preprocessing = false
+
+[model]
+node_embedding_dimensions = 100
+edge_embedding_dimensions = 100
+
+[model.decoder]
+name = "DistMult"
+
+[training]
+train_batch_size = 48315
+
+max_epochs = 100

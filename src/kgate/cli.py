@@ -39,6 +39,7 @@ from typing import Any, Callable, Sequence
 import torch
 
 from kgate import Architect
+from kgate.config import Configuration
 from kgate.utils import find_best_model
 from kgate.constants import (
     SUPPORTED_DECODERS,
@@ -46,7 +47,8 @@ from kgate.constants import (
     SUPPORTED_INITIALIZERS,
     SUPPORTED_LOSSES,
     SUPPORTED_REGULARIZER_PARAMS,
-    SUPPORTED_REGULARIZERS,
+    SUPPORTED_CONSTRAINTS,
+    SUPPORTED_PENALTIES,
     SUPPORTED_NORMALIZERS,
     SUPPORTED_NORMALIZER_PARAMS,
     SUPPORTED_SAMPLERS,
@@ -77,6 +79,16 @@ def _choice_type(options: dict[str, str], what: str) -> Callable[[str], str]:
             return options[key]
         valid = ", ".join(sorted(set(options.values())))
         raise argparse.ArgumentTypeError(f"invalid {what} '{value}'. Choose from: {valid}")
+
+    return convert
+
+
+def _targets_type(options: dict[str, str], what: str) -> Callable[[str], str]:
+    """Return an argparse type for a parameter selection: one or several options joined with "+"."""
+    choice = _choice_type(options, what)
+
+    def convert(value: str) -> str:
+        return "+".join(choice(part) for part in value.split("+"))
 
     return convert
 
@@ -129,7 +141,8 @@ DECODER_OPTIONS = _canonical_options(SUPPORTED_DECODERS)
 INITIALIZER_OPTIONS = _canonical_options(SUPPORTED_INITIALIZERS)
 LOSS_OPTIONS = _canonical_options(SUPPORTED_LOSSES)
 SAMPLER_OPTIONS = _canonical_options(SUPPORTED_SAMPLERS)
-REGULARIZER_OPTIONS = _canonical_options(SUPPORTED_REGULARIZERS + ["None"])
+CONSTRAINT_OPTIONS = _canonical_options(SUPPORTED_CONSTRAINTS + ["None"])
+PENALTY_OPTIONS = _canonical_options(SUPPORTED_PENALTIES + ["None"])
 REGULARIZER_PARAM_OPTIONS = _canonical_options(SUPPORTED_REGULARIZER_PARAMS)
 NORMALIZER_OPTIONS = _canonical_options(SUPPORTED_NORMALIZERS + ["None"])
 NORMALIZER_PARAM_OPTIONS = _canonical_options(SUPPORTED_NORMALIZER_PARAMS)
@@ -192,6 +205,9 @@ def build_parser() -> argparse.ArgumentParser:
             "\n"
             "  kgate --dataset FB15k-237 --output runs/fb15k\n"
             "      Run the standard FB15k-237 benchmark (downloaded automatically).\n"
+            "\n"
+            "  kgate --dataset FB15k-237 --output runs/rotate --decoder RotatE --preset FB15k-237\n"
+            "      Use the hyperparameters reported in the RotatE paper for FB15k-237.\n"
             "\n"
             "  kgate my_kg.csv --output runs/my_run --dry-run\n"
             "      Check that everything is set up correctly without training.\n"
@@ -294,6 +310,29 @@ def build_parser() -> argparse.ArgumentParser:
         help="distance used by TransE-like decoders: L1 or L2 (default: L2); TorusE also accepts torus_L1, torus_L2, torus_eL2",
     )
     group.add_argument(
+        "--squared-l2",
+        action=argparse.BooleanOptionalAction,
+        default=None,
+        help="whether the L2 dissimilarity of TransE, TransH, TransR and TransD is squared (default) or not",
+    )
+    group.add_argument(
+        "--preset",
+        action="append",
+        metavar="NAME",
+        help=(
+            "hyperparameter preset reproducing a published model, applied to every option you do not set "
+            "yourself. Repeat to combine presets, which are applied in order: base model (e.g. TransE), model "
+            "on a specific graph (e.g. TransE_FB15k, or FB15k for short), library compatibility (TorchKGE, PyKEEN, PyG, AmpliGraph or DGL-KE). "
+            "Also accepts the path to a TOML preset file"
+        ),
+    )
+    group.add_argument(
+        "--auto-preset",
+        action=argparse.BooleanOptionalAction,
+        default=None,
+        help="automatically apply the base preset of the decoder (default: on; use --no-auto-preset for the plain KGATE defaults)",
+    )
+    group.add_argument(
         "--filters",
         type=int,
         metavar="INT",
@@ -335,20 +374,60 @@ def build_parser() -> argparse.ArgumentParser:
         metavar="INT",
         help="Node2Vec only: context window size (default: 8)",
     )
+    # The former --regularizer, --regularize and --regularize-every options are kept as aliases
     group.add_argument(
-        "--regularizer",
-        type=_choice_type(REGULARIZER_OPTIONS, "regularizer"),
+        "--constraint", "--regularizer",
+        dest="constraint",
+        type=_choice_type(CONSTRAINT_OPTIONS, "constraint"),
         metavar="NAME",
         help=(
-            "parameter normalization applied after each epoch: None (default), L1 or L2. "
-            "Choose from: " + ", ".join(REGULARIZER_OPTIONS.values())
+            "regularizer constraint, projecting the parameters in place: None (default), L1, L2, L1_max, L2_max "
+            "(projection onto the unit ball) or unit_modulus (complex coordinates of modulus 1). "
+            "Choose from: " + ", ".join(CONSTRAINT_OPTIONS.values())
         ),
     )
     group.add_argument(
-        "--regularize",
-        type=_choice_type(REGULARIZER_PARAM_OPTIONS, "parameter selection"),
+        "--constrain", "--regularize",
+        dest="constrain",
+        type=_targets_type(REGULARIZER_PARAM_OPTIONS, "parameter selection"),
         metavar="NAME",
-        help="which embeddings the regularizer is applied to: node (default), edge or all",
+        help="which parameters the constraint is applied to: node (default), edge, decoder (e.g. the TransH "
+             "normal vectors) or all (all three), combined with + (e.g. node+decoder)",
+    )
+    group.add_argument(
+        "--constrain-every", "--regularize-every",
+        dest="constrain_every",
+        type=_choice_type({"step": "step", "epoch": "epoch"}, "constraint frequency"),
+        metavar="WHEN",
+        help="when the constraint is applied: after each optimizer step (step, default) or at the end of each epoch (epoch)",
+    )
+    group.add_argument(
+        "--penalty",
+        type=_choice_type(PENALTY_OPTIONS, "penalty"),
+        metavar="NAME",
+        help=(
+            "regularizer penalty added to the loss, on the embeddings of the positive triplets: None (default), "
+            "L2, N3 (Lacroix et al. 2018) or Lp (order given by --penalty-p). Choose from: "
+            + ", ".join(PENALTY_OPTIONS.values())
+        ),
+    )
+    group.add_argument(
+        "--penalty-weight",
+        type=float,
+        metavar="FLOAT",
+        help="weight (lambda) of the penalty in the loss (default: 0, no effect)",
+    )
+    group.add_argument(
+        "--penalize",
+        type=_targets_type({"node": "node", "edge": "edge", "all": "all"}, "penalty selection"),
+        metavar="NAME",
+        help="which embeddings the penalty applies to: node, edge or all (both, default)",
+    )
+    group.add_argument(
+        "--penalty-p",
+        type=float,
+        metavar="FLOAT",
+        help="order of the Lp penalty (default: 2)",
     )
     group.add_argument(
         "--normalizer",
@@ -357,31 +436,40 @@ def build_parser() -> argparse.ArgumentParser:
         help=(
             "embedding normalization function, applied both after the initializer "
             "runs (initial_normalization) and during the training loop "
-            "(training_normalization): L2 (default), L1 or None. Choose from: "
+            "(training_normalization): L2 (default), L1, L1_max, L2_max, unit_modulus or None. Choose from: "
             + ", ".join(NORMALIZER_OPTIONS.values())
         ),
     )
     group.add_argument(
         "--normalize",
-        type=_choice_type(NORMALIZER_PARAM_OPTIONS, "embedding selection"),
+        type=_targets_type(NORMALIZER_PARAM_OPTIONS, "embedding selection"),
         metavar="NAME",
         help=(
             "which embeddings the normalizer is applied to, both after the "
             "initializer runs (initial_parameters) and during the training loop "
-            "(training_parameters): node, edge or all (default: all)"
+            "(training_parameters): node, edge, decoder or all (all three, default), "
+            "combined with + (e.g. node+edge)"
         ),
     )
     group.add_argument(
         "--loss",
         type=_choice_type(LOSS_OPTIONS, "loss"),
         metavar="NAME",
-        help="training objective: Margin (default) or BCE. Choose from: " + ", ".join(LOSS_OPTIONS.values()),
+        help="training objective: Margin (default), BCE, Logistic, Reconstruction (RESCAL only) or SelfAdversarial (RotatE). Choose from: " + ", ".join(LOSS_OPTIONS.values()),
     )
     group.add_argument(
         "--margin",
-        type=int,
-        metavar="INT",
-        help="value by which positive triplets must outscore negative ones, for the Margin loss (default: 1)",
+        type=float,
+        metavar="FLOAT",
+        help="for the Margin loss, value by which positive triplets must outscore negative ones; "
+             "for the SelfAdversarial loss, the fixed margin gamma (default: 1)",
+    )
+    group.add_argument(
+        "--adversarial-temperature",
+        type=float,
+        metavar="FLOAT",
+        help="sampling temperature of the negative triplets for the SelfAdversarial loss; "
+             "0 weights them uniformly (default: 1.0)",
     )
     group.add_argument(
         "--reduction",
@@ -650,6 +738,10 @@ def build_config_dict(args: argparse.Namespace) -> dict:
         put((), "output_directory", args.output)
     if args.verbose is not None:
         put((), "verbose", args.verbose)
+    if args.preset is not None:
+        put((), "presets", args.preset)
+    if args.auto_preset is not None:
+        put((), "auto_preset", args.auto_preset)
 
     # [preprocessing]
     pre: dict[str, Any] = {}
@@ -708,16 +800,34 @@ def build_config_dict(args: argparse.Namespace) -> dict:
         dec["name"] = args.decoder
     if args.dissimilarity is not None:
         dec["dissimilarity"] = args.dissimilarity
+    if args.squared_l2 is not None:
+        dec["squared_l2"] = args.squared_l2
     if args.filters is not None:
         dec["filter_count"] = args.filters
     if dec:
         model["decoder"] = dec
 
+    constraint: dict[str, Any] = {}
+    if args.constraint is not None:
+        constraint["name"] = args.constraint
+    if args.constrain is not None:
+        constraint["params"] = args.constrain
+    if args.constrain_every is not None:
+        constraint["frequency"] = args.constrain_every
+    penalty: dict[str, Any] = {}
+    if args.penalty is not None:
+        penalty["name"] = args.penalty
+    if args.penalty_weight is not None:
+        penalty["weight"] = args.penalty_weight
+    if args.penalize is not None:
+        penalty["params"] = args.penalize
+    if args.penalty_p is not None:
+        penalty["p"] = args.penalty_p
     reg: dict[str, Any] = {}
-    if args.regularizer is not None:
-        reg["name"] = args.regularizer
-    if args.regularize is not None:
-        reg["params"] = args.regularize
+    if constraint:
+        reg["constraint"] = constraint
+    if penalty:
+        reg["penalty"] = penalty
     if reg:
         model["regularizer"] = reg
 
@@ -736,6 +846,8 @@ def build_config_dict(args: argparse.Namespace) -> dict:
         loss["name"] = args.loss
     if args.margin is not None:
         loss["margin"] = args.margin
+    if args.adversarial_temperature is not None:
+        loss["adversarial_temperature"] = args.adversarial_temperature
     if args.reduction is not None:
         loss["reduction"] = args.reduction
     if loss:
@@ -873,6 +985,9 @@ def validate(args: argparse.Namespace, file_cfg: dict) -> tuple[list[str], list[
         (args.walk_length, 1, None, "--walk-length must be at least 1"),
         (args.context_size, 1, None, "--context-size must be at least 1"),
         (args.margin, 0, None, "--margin must be a non-negative number"),
+        (args.penalty_weight, 0, None, "--penalty-weight must be a non-negative number"),
+        (args.penalty_p, 1, None, "--penalty-p must be at least 1"),
+        (args.adversarial_temperature, 0, None, "--adversarial-temperature must be a non-negative number"),
         (args.theta_cartesian, 0, 1, "--theta-cartesian must be between 0 and 1"),
         (args.theta_first, 0, 1, "--theta-first must be between 0 and 1"),
         (args.theta_second, 0, 1, "--theta-second must be between 0 and 1"),
@@ -916,6 +1031,15 @@ def print_summary(effective: dict, args: argparse.Namespace) -> None:
     """Print a plain-language summary of the resolved run configuration."""
     model = effective.get("model", {})
     loss = model.get("loss", {})
+    regularizer = model.get("regularizer", {})
+    constraint = regularizer.get("constraint", {})
+    penalty = regularizer.get("penalty", {})
+    regularizer_parts = []
+    if constraint.get("name", "None") != "None":
+        regularizer_parts.append(f"constraint {constraint['name']} on {constraint.get('params', '')} "
+                                 f"(each {constraint.get('frequency', '')})")
+    if penalty.get("name", "None") != "None":
+        regularizer_parts.append(f"penalty {penalty['name']} on {penalty.get('params', '')} (weight: {penalty.get('weight', '')})")
     decoder = model.get("decoder", {})
     encoder = model.get("encoder", {})
     initializer = model.get("initializer", {})
@@ -944,11 +1068,15 @@ def print_summary(effective: dict, args: argparse.Namespace) -> None:
         f"KGATE {_version()} — knowledge graph embedding",
         f"  Knowledge graph   : {source}",
         f"  Output directory  : {effective.get('output_directory', '')}",
+        f"  Presets           : {', '.join(str(preset) for preset in effective.get('presets', [])) or 'none'}",
         f"  Decoder           : {decoder.get('name', '')} (dissimilarity: {decoder.get('dissimilarity', '')})",
         f"  Encoder           : {encoder.get('name', '')}",
         f"  Initializer       : {initializer.get('name', '')}",
         f"  Dimensions        : nodes {model.get('node_embedding_dimensions')}, edges {edge_dim}",
-        f"  Loss              : {loss.get('name', '')} (margin: {loss.get('margin', '')}, reduction: {loss.get('reduction', '')})",
+        f"  Loss              : {loss.get('name', '')} (margin: {loss.get('margin', '')}, "
+        + (f"temperature: {loss.get('adversarial_temperature', '')}, " if loss.get('name') == "SelfAdversarial" else "")
+        + f"reduction: {loss.get('reduction', '')})",
+        f"  Regularizer       : {', '.join(regularizer_parts) or 'none'}",
         f"  Negative sampler  : {sampler.get('name', '')} ({sampler.get('negative_triplet_count', '')} negative(s) per triplet)",
         f"  Optimizer         : {optimizer.get('name', '')} (lr: {optimizer_params.get('learning_rate', '')}, weight decay: {optimizer_params.get('weight_decay', '')})",
         f"  Training          : up to {training.get('max_epochs', '')} epochs, early stopping patience {training.get('patience', '')}",
@@ -1120,12 +1248,22 @@ def main(argv: Sequence[str] | None = None) -> int:
         print("Run 'kgate --help' for usage and examples.", file=sys.stderr)
         return 2
 
-    # Resolve the effective configuration (defaults < file < command line).
+    # Resolve the effective configuration (defaults < presets < file < command line).
+    # Logs are silenced here: the Architect parses the configuration again and reports them.
+    logging.disable(logging.WARNING)
     try:
-        template = load_default_template()
+        effective = Configuration.parse(config_path or "", cli_cfg)
+    except ValueError as exc:
+        print(f"error: {exc}", file=sys.stderr)
+        return 2
     except Exception:
-        template = {}
-    effective = deep_merge(deep_merge(template, file_cfg), cli_cfg)
+        try:
+            template = load_default_template()
+        except Exception:
+            template = {}
+        effective = deep_merge(deep_merge(template, file_cfg), cli_cfg)
+    finally:
+        logging.disable(logging.NOTSET)
 
     # Wire the 'verbose' setting to the logging level, so --no-verbose actually works.
     verbose = bool(effective.get("verbose", True))

@@ -1,0 +1,17 @@
+# Configuration preset for the ConvKB decoder on the WN18RR Knowledge Graph according to Nguyen et al. 2018: https://aclanthology.org/N18-2053/
+preset_weight = 5
+
+[preprocessing]
+run_preprocessing = false
+
+[model]
+node_embedding_dimensions = 50
+edge_embedding_dimensions = 50
+
+[model.decoder]
+name = "ConvKB"
+
+filter_count = 500
+
+[optimizer.params]
+learning_rate = 0.0001

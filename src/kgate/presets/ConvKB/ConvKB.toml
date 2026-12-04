@@ -1,0 +1,32 @@
+# Configuration preset for the ConvKB decoder according to Nguyen et al. 2018: https://aclanthology.org/N18-2053/
+# The softplus loss of the paper is equivalent to a binary cross-entropy loss. Its L2 regularization (0.001)
+# only applies to the output weights, and is approximated by the optimizer weight decay.
+# The paper initializes the embeddings with TransE results.
+preset_weight = 1
+
+[model.decoder]
+name = "ConvKB"
+
+[model.normalizer]
+initial_normalization = "None"
+
+training_normalization = "None"
+
+[model.loss]
+name = "BCE"
+
+reduction = "sum"
+
+[negative_sampler]
+name = "Bernoulli"
+
+[optimizer]
+name = "Adam"
+
+[optimizer.params]
+weight_decay = 0.001
+
+[training]
+max_epochs = 200
+
+train_batch_size = 256

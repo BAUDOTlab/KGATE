@@ -1,0 +1,32 @@
+# Configuration preset for the RotatE decoder according to Sun et al. 2019: https://arxiv.org/abs/1902.10197
+# Trained with the paper's self-adversarial negative sampling loss -log sigmoid(gamma - d) - sum p_i log sigmoid(d_i - gamma)
+# and uniform negative sampling. The margin gamma and the adversarial temperature depend on the graph (see the graph presets).
+# No regularization is used.
+preset_weight = 1
+
+[model.decoder]
+name = "RotatE"
+
+[model.normalizer]
+initial_normalization = "None"
+
+training_normalization = "None"
+
+[model.loss]
+name = "SelfAdversarial"
+
+reduction = "mean"
+
+# Defaults of the authors' code, overwritten by the graph presets
+margin = 12.0
+
+adversarial_temperature = 1.0
+
+[negative_sampler]
+name = "Uniform"
+
+[optimizer]
+name = "Adam"
+
+[optimizer.params]
+weight_decay = 0

@@ -8,10 +8,12 @@ import logging
 from pathlib import Path
 import tomllib
 import tomli_w
-from importlib.resources import open_binary
+from importlib.resources import open_binary, files
 
-from .constants import SUPPORTED_ENCODERS, SUPPORTED_DECODERS, SUPPORTED_SAMPLERS, SUPPORTED_LOSSES, SUPPORTED_REGULARIZERS, SUPPORTED_REGULARIZER_PARAMS, SUPPORTED_NORMALIZERS, SUPPORTED_NORMALIZER_PARAMS
+from .constants import SUPPORTED_ENCODERS, SUPPORTED_DECODERS, SUPPORTED_SAMPLERS, SUPPORTED_LOSSES, SUPPORTED_CONSTRAINTS, SUPPORTED_PENALTIES, SUPPORTED_REGULARIZER_PARAMS, SUPPORTED_NORMALIZERS, SUPPORTED_NORMALIZER_PARAMS
 from .utils import set_random_seeds
+from .normalizers import resolve_parameter_targets
+from .initializers import RANDOM_DISTRIBUTIONS
 
 import torch
 
@@ -20,6 +22,15 @@ logging.basicConfig(
     level = logging_level,  
     format = "%(asctime)s - %(levelname)s - %(message)s" 
 )
+
+
+# Directory, within the kgate package, containing the configuration presets
+PRESET_DIRECTORY = "presets"
+# Key of a preset file defining the order in which presets are applied
+PRESET_WEIGHT_KEY = "preset_weight"
+DECODER_SPECIFIC_KEY = "decoder_specific"
+# Weight of presets without a preset_weight key: they are applied after KGATE presets
+DEFAULT_PRESET_WEIGHT = 100
 
 
 class Configuration:
@@ -92,26 +103,166 @@ class Configuration:
             with open(config_path, "rb") as f:
                 configuration = tomllib.load(f)
 
+        # Read the former flat [model.regularizer] keys as the constraint
+        configuration = Configuration.migrate_regularizer_section(configuration, config_path)
+        config_dictionnary = Configuration.migrate_regularizer_section(config_dictionnary, "the inline configuration")
+
+        preset_configuration, applied_presets = Configuration.resolve_presets(default_config,
+                                                                              configuration,
+                                                                              config_dictionnary)
+
         # Make the final configuration, using priority orders:
         # 1. Inline configuration (config_dictionnary)
         # 2. Configuration file (config)
-        # 3. Default configuration (default_config)
+        # 3. Presets, applied sequentially by increasing preset_weight
+        # 4. Default configuration (default_config)
         # If a default value is None, consider it required and not defaultable
-        configuration = {  key: Configuration.set_config_key(key, default_config, configuration, config_dictionnary)
+        configuration = {  key: Configuration.set_config_key(key, default_config, configuration, config_dictionnary, preset_configuration)
                     for key
                     in default_config}
+
+        # Record the presets that were actually applied, in order, so that a saved
+        # configuration documents where its values come from.
+        configuration["presets"] = applied_presets
 
         return configuration
 
     @staticmethod
-    def set_config_key( key: str,
-                        default: dict,
+    def migrate_regularizer_section(configuration: dict | None, source: str) -> dict | None:
+        """
+        Move the former flat regularizer keys (`[model.regularizer] name`, `params` and `frequency`, from
+        before the penalties were introduced) to `[model.regularizer.constraint]`, with a deprecation
+        warning. Keys already set in `[model.regularizer.constraint]` take priority.
+
+        Arguments
+        ---------
+        configuration: dict, optional
+            A raw configuration (inline, configuration file or preset). It is not modified.
+        source: str
+            Where the configuration comes from, for the warning.
+
+        Returns
+        -------
+        configuration: dict or None
+            The configuration with the regularizer keys moved, or the same object if there was nothing to move.
+        """
+        regularizer = (configuration or {}).get("model", {}).get("regularizer")
+        if not isinstance(regularizer, dict):
+            return configuration
+        legacy = {key: regularizer[key] for key in ("name", "params", "frequency") if key in regularizer}
+        if not legacy:
+            return configuration
+
+        logging.warning(f"[model.regularizer] {', '.join(legacy)} in {source or 'the configuration'} are deprecated: "
+                        f"they now belong to [model.regularizer.constraint].")
+        migrated_regularizer = {key: value for key, value in regularizer.items() if key not in legacy}
+        migrated_regularizer["constraint"] = {**legacy, **regularizer.get("constraint", {})}
+        return {**configuration, "model": {**configuration["model"], "regularizer": migrated_regularizer}}
+
+    @staticmethod
+    def available_presets() -> dict[str, Path]:
+        """
+        List the presets shipped with KGATE.
+
+        Presets are TOML files stored in the `kgate/presets` directory (and its subdirectories).
+        A preset is identified by its file name without extension (e.g. "TransE_FB15k").
+
+        Returns
+        -------
+        presets: dict
+            Mapping from preset name to the path of the preset file.
+        """
+        preset_directory = files("kgate").joinpath(PRESET_DIRECTORY)
+        presets = {}
+        for preset_file in sorted(Path(str(preset_directory)).rglob("*.toml")):
+            presets[preset_file.stem] = preset_file
+        return presets
+
+    @staticmethod
+    def load_preset(name: str, decoder_name: str | None = None) -> Tuple[str, float, dict]:
+        """
+        Find and load a preset.
+
+        The preset is looked up, in order, as:
+        1. A path to a TOML file (for user-defined presets).
+        2. The name of a preset shipped with KGATE (e.g. "TransE_FB15k" or "TorchKGE").
+        3. The name of a preset for the given decoder (e.g. "FB15k" with the TransE decoder resolves to "TransE_FB15k").
+
+        A preset can hold parameters that only apply to some decoders in a `[decoder_specific.<decoder name>]`
+        table (e.g. `[decoder_specific.TransE.model.normalizer]`). When `decoder_name` is given, its table is
+        merged on top of the rest of the preset; the tables of the other decoders are ignored.
+
+        Arguments
+        ---------
+        name: str
+            Name of, or path to, the preset.
+        decoder_name: str, optional
+            Name of the decoder, used to resolve short preset names and to apply the decoder-specific parameters.
+
+        Raises
+        ------
+        ValueError
+            The preset could not be found.
+
+        Returns
+        -------
+        name: str
+            The resolved name of the preset.
+        weight: float
+            The preset weight, which defines the order in which presets are applied
+            (lowest first). Presets without a `preset_weight` key are applied last.
+        preset: dict
+            The preset parameters, without its metadata keys.
+        """
+        available = Configuration.available_presets()
+        path = Path(name)
+
+        if path.suffix == ".toml" and path.is_file():
+            resolved_name = str(path)
+        elif name in available:
+            resolved_name, path = name, available[name]
+        elif decoder_name is not None and f"{decoder_name}_{name}" in available:
+            resolved_name = f"{decoder_name}_{name}"
+            path = available[resolved_name]
+        else:
+            raise ValueError(f"Preset \"{name}\" not found. It must be either a path to a TOML file or one of: {', '.join(available)}")
+
+        with open(path, "rb") as f:
+            preset = tomllib.load(f)
+
+        preset = Configuration.migrate_regularizer_section(preset, f"preset {resolved_name}")
+        weight = preset.pop(PRESET_WEIGHT_KEY, DEFAULT_PRESET_WEIGHT)
+        # Presets cannot select other presets
+        preset.pop("presets", None)
+        preset.pop("auto_preset", None)
+
+        decoder_specific = preset.pop(DECODER_SPECIFIC_KEY, {})
+        if decoder_name is not None and decoder_name in decoder_specific:
+            specific = Configuration.migrate_regularizer_section(decoder_specific[decoder_name],
+                                                                 f"preset {resolved_name} ({decoder_name})")
+            preset = Configuration.merge_dictionaries(preset, specific)
+
+        return resolved_name, weight, preset
+
+    @staticmethod
+    def resolve_presets(default: dict,
                         config: dict | None = None,
                         inline: dict | None = None
-                        ) -> str | int | bool | list | dict:
+                        ) -> Tuple[dict, List[str]]:
         """
-        For a specific parameter, a 'key', compare default, inline and user-made configurations to give
-        the key value with priority order: inline configuration, configuration file, default configuration.
+        Merge the presets requested by the user into a single preset configuration.
+
+        The presets are selected with the top-level `presets` parameter (inline or in the configuration file).
+        Unless `auto_preset` is set to false, the base preset of the decoder (e.g. "TransE") is also applied.
+
+        The presets are applied sequentially by increasing `preset_weight`, each one overwriting the
+        previous ones where they conflict. KGATE presets use the following weights:
+        1. Base model presets (e.g. TransE)
+        5. Model on a specific graph presets (e.g. TransE_FB15k)
+        10. Library compatibility presets (TorchKGE, PyKEEN, PyG, AmpliGraph, DGL-KE)
+        Presets with the same weight are applied in the order given by the user.
+
+        The resulting preset configuration only fills in the parameters not set by the user.
 
         Arguments
         ---------
@@ -121,6 +272,110 @@ class Configuration:
             The configuration parsed from the config file.
         inline: dict, optional
             The inline parsed configuration as a python dictionnary.
+
+        Returns
+        -------
+        preset_configuration: dict
+            The merged configuration of all applied presets.
+        applied_presets: list of str
+            The names of the applied presets, in application order.
+        """
+        user_layers = [layer for layer in (inline, config) if layer]
+
+        def user_value(*path: str) -> Any:
+            for layer in user_layers:
+                node = layer
+                for part in path:
+                    if not isinstance(node, dict) or part not in node:
+                        break
+                    node = node[part]
+                else:
+                    return node
+            return None
+
+        requested = user_value("presets")
+        if requested is None:
+            requested = default.get("presets", [])
+        if isinstance(requested, str):
+            requested = [requested]
+
+        auto_preset = user_value("auto_preset")
+        if auto_preset is None:
+            auto_preset = default.get("auto_preset", True)
+
+        available = Configuration.available_presets()
+
+        # Find which decoder will be used: the user's choice, else the one selected by the
+        # presets that can be resolved without knowing the decoder, else the default one.
+        decoder_name = user_value("model", "decoder", "name")
+        if decoder_name is None:
+            full_presets = [Configuration.load_preset(name)
+                            for name in requested
+                            if name in available or Path(name).is_file()]
+            for _, _, preset in sorted(full_presets, key = lambda preset: preset[1]):
+                decoder_name = preset.get("model", {}).get("decoder", {}).get("name", decoder_name)
+        if decoder_name is None:
+            decoder_name = default["model"]["decoder"]["name"]
+        # The decoder may be a list during a grid search
+        if not isinstance(decoder_name, str):
+            decoder_name = None
+
+        presets = []
+        for name in requested:
+            resolved_name, weight, preset = Configuration.load_preset(name, decoder_name)
+            if resolved_name not in [preset[0] for preset in presets]:
+                presets.append((resolved_name, weight, preset))
+
+        if auto_preset and decoder_name in available and decoder_name not in [preset[0] for preset in presets]:
+            presets.insert(0, Configuration.load_preset(decoder_name, decoder_name))
+
+        # Stable sort: presets with the same weight keep the order given by the user
+        presets.sort(key = lambda preset: preset[1])
+
+        preset_configuration = {}
+        for resolved_name, _, preset in presets:
+            preset_decoder = preset.get("model", {}).get("decoder", {}).get("name")
+            if decoder_name is not None and preset_decoder is not None and preset_decoder != decoder_name:
+                logging.warning(f"Preset {resolved_name} is meant for the {preset_decoder} decoder, but {decoder_name} is used.")
+            logging.info(f"Applying preset {resolved_name}")
+            preset_configuration = Configuration.merge_dictionaries(preset_configuration, preset)
+
+        return preset_configuration, [preset[0] for preset in presets]
+
+    @staticmethod
+    def merge_dictionaries(base: dict, override: dict) -> dict:
+        """
+        Recursively merge two dictionaries, values from `override` taking priority.
+        """
+        merged = dict(base)
+        for key, value in override.items():
+            if isinstance(value, dict) and isinstance(merged.get(key), dict):
+                merged[key] = Configuration.merge_dictionaries(merged[key], value)
+            else:
+                merged[key] = value
+        return merged
+
+    @staticmethod
+    def set_config_key( key: str,
+                        default: dict,
+                        config: dict | None = None,
+                        inline: dict | None = None,
+                        preset: dict | None = None
+                        ) -> str | int | bool | list | dict:
+        """
+        For a specific parameter, a 'key', compare default, inline, preset and user-made configurations to give
+        the key value with priority order: inline configuration, configuration file, presets, default configuration.
+
+        Arguments
+        ---------
+        default: dict
+            The default parsed configuration as a python dictionnary.
+        config: dict, optional
+            The configuration parsed from the config file.
+        inline: dict, optional
+            The inline parsed configuration as a python dictionnary.
+        preset: dict, optional
+            The merged configuration of the applied presets (see `Configuration.resolve_presets`).
 
         Raises
         ------
@@ -151,6 +406,11 @@ class Configuration:
         else: 
             config_value = None
 
+        if preset is not None and key in preset:
+            preset_value = preset[key]
+        else:
+            preset_value = None
+
         # If the value is a dict, recursively call this function on each of its keys
         if key in default and isinstance(default[key], dict):
             new_value = {}
@@ -162,15 +422,20 @@ class Configuration:
             if inline_value is not None:
                 # If they exist, keys are taken from inline inputs
                 keys += (list(inline_value.keys()))
+            if preset_value is not None:
+                # If they exist, keys are taken from presets
+                keys += (list(preset_value.keys()))
             for child_key in set(keys):
-                new_value.update({child_key: Configuration.set_config_key(child_key, default[key], config_value, inline_value)})
+                new_value.update({child_key: Configuration.set_config_key(child_key, default[key], config_value, inline_value, preset_value)})
             return new_value
         
-        # Return the key value in priority from: inline, config, default
+        # Return the key value in priority from: inline, config, preset, default
         if inline_value is not None:
             return inline_value
         elif config_value is not None:
             return config_value
+        elif preset_value is not None:
+            return preset_value
         elif default[key] is not None:
             logging.info(f"No value set for parameter {key}. Defaulting to {default[key]}")
             return default[key]
@@ -193,6 +458,16 @@ class Configuration:
 
         with open(config_path, "wb") as f:
             tomli_w.dump(self._configuration, f)
+
+    @property
+    def presets(self) -> List[str]:
+        """
+        Names of the presets applied to this configuration, in the order they were applied.
+
+        Presets are selected with the `presets` parameter, and the base preset of the decoder
+        is automatically added unless `auto_preset` is false. See `Configuration.resolve_presets`.
+        """
+        return self._configuration.get("presets", [])
 
     @property
     def seed(self) -> int:
@@ -657,6 +932,92 @@ class Initializer_Configuration:
         self.name = name
 
     @property
+    def random_distribution(self) -> str:
+        """
+        Random distribution of the node embeddings, and of the edge embeddings and decoder parameters
+        unless they have their own (see `edge_random_distribution` and `decoder_random_distribution`).
+
+        Supported distributions (see `kgate.initializers.RANDOM_DISTRIBUTIONS`):
+        - `xavier_uniform` (default) and `xavier_normal`: PyTorch's Xavier (Glorot) distributions.
+        - `truncated_xavier_normal`: Keras' GlorotNormal, a normal distribution truncated at two standard deviations.
+        - `uniform`: U(low / s, high / s), s given by `scale` (`none`, `dim` or `sqrt_dim`).
+        - `normal`: N(mean, (std / s)²), s given by `scale`.
+        - `unit_modulus_phases`: complex numbers of modulus 1 ([cos | sin] of uniform phases), for the
+          RotatE and ComplEx embeddings.
+
+        Their keyword arguments are given in `distribution_parameters`.
+        """
+        return self._configuration.get("random_distribution", "xavier_uniform")
+
+    @random_distribution.setter
+    def random_distribution(self, distribution: str):
+        Initializer_Configuration.validate_distribution(distribution)
+        self._configuration["random_distribution"] = distribution
+
+    @property
+    def distribution_parameters(self) -> dict:
+        """
+        Keyword arguments of `random_distribution` (e.g. `gain` for the Xavier distributions, `low`,
+        `high` and `scale` for `uniform`, `mean`, `std` and `scale` for `normal`).
+        """
+        return self._configuration.get("distribution_parameters", {})
+
+    @property
+    def edge_random_distribution(self) -> str:
+        """
+        Random distribution of the edge embeddings. An empty string (default) uses `random_distribution`
+        and `distribution_parameters`.
+        """
+        return self._configuration.get("edge_random_distribution", "")
+
+    @edge_random_distribution.setter
+    def edge_random_distribution(self, distribution: str):
+        if distribution:
+            Initializer_Configuration.validate_distribution(distribution)
+        self._configuration["edge_random_distribution"] = distribution
+
+    @property
+    def edge_distribution_parameters(self) -> dict:
+        """
+        Keyword arguments of `edge_random_distribution`.
+        """
+        return self._configuration.get("edge_distribution_parameters", {})
+
+    @property
+    def decoder_random_distribution(self) -> str:
+        """
+        Random distribution of the parameters created by the decoders (the TransH normal vectors, the
+        TransR projection matrices, the TransD projection vectors and the RESCAL edge matrices). An empty
+        string (default) uses `random_distribution` and `distribution_parameters`.
+        """
+        return self._configuration.get("decoder_random_distribution", "")
+
+    @decoder_random_distribution.setter
+    def decoder_random_distribution(self, distribution: str):
+        if distribution:
+            Initializer_Configuration.validate_distribution(distribution)
+        self._configuration["decoder_random_distribution"] = distribution
+
+    @property
+    def decoder_distribution_parameters(self) -> dict:
+        """
+        Keyword arguments of `decoder_random_distribution`.
+        """
+        return self._configuration.get("decoder_distribution_parameters", {})
+
+    @staticmethod
+    def validate_distribution(distribution: str):
+        """
+        Check that the given random distribution is supported.
+
+        Raises
+        ------
+        AssertionError
+            If the distribution is not one of `kgate.initializers.RANDOM_DISTRIBUTIONS`.
+        """
+        assert distribution in RANDOM_DISTRIBUTIONS, f"Unsupported random distribution {distribution}. KGATE supports {', '.join(RANDOM_DISTRIBUTIONS)}."
+
+    @property
     def walk_length(self) -> int:
         """
         Node2Vec parameter
@@ -976,6 +1337,8 @@ class Decoder_Configuration:
 
         TorusE has three additionnal dissimilarities that are used only for it.
 
+        Whether the L2 dissimilarity is squared is set by `squared_l2`.
+
         Default is L2
         """
         return self._configuration.get("dissimilarity", "L2")
@@ -985,6 +1348,21 @@ class Decoder_Configuration:
         if "torus" in dissimilarity.lower() and not self.name != "TorusE":
             raise ValueError(f"Only the TorusE decoder can be used with torus-specific dissimilarities. The current decoder is {self.name}.")
         self._configuration["dissimilarity"] = dissimilarity
+
+    @property
+    def squared_l2(self) -> bool:
+        """
+        Whether the L2 dissimilarity should be squared or not. It changes the scale of the
+        scores, and therefore the meaning of the margin.
+
+        Default is True.
+        """
+        return self._configuration.get("squared_l2", True)
+
+    @squared_l2.setter
+    def squared_l2(self, squared: bool):
+        assert isinstance(squared, bool), f"squared_l2 must be a boolean, but got {squared}"
+        self._configuration["squared_l2"] = squared
 
     @property
     def filter_count(self) -> int:
@@ -1054,16 +1432,257 @@ class Decoder_Configuration:
         self._configuration["sphere_beta"] = sphere_beta
 
 
+class Constraint_Configuration:
+    """
+    Constraint part of the regularizer configuration (`[model.regularizer.constraint]`).
+
+    The constraint projects the selected parameters in place (e.g. rows of unit L2 norm), after each
+    optimizer step or at the end of each epoch (see `kgate.regularizers.Constraint`).
+
+    This class is not meant to be used as a standalone, but to make access to
+    configuration parameter easier.
+
+    Arguments
+    ---------
+    constraint_configuration: dict
+        Dictionary containing only the constraint configuration.
+    """
+
+    def __init__(self, constraint_configuration: dict):
+        self._configuration = constraint_configuration
+        self.supported_constraints = SUPPORTED_CONSTRAINTS
+
+        # "None" means no constraint. Any other name must be a supported
+        # constraint function, or it is considered a custom function name.
+        name = constraint_configuration.get("name", "None")
+        if name != "None" and name not in self.supported_constraints:
+            logging.warning(f"Constraint name {name} is not a builtin KGATE constraint function. It will be considered a custom function name.")
+            self.register_name(name)
+
+    def __repr__(self):
+        config_repr = "\n".join([f"{key}: {value}" for key, value in self._configuration.items()])
+        return f"{self.__class__.__name__}\n{config_repr}\n"
+
+    @property
+    def name(self) -> str:
+        """
+        The name of the constraint function to apply.
+
+        When using builtin KGATE constraint functions, possible values are:
+        - `L1`: row-wise L1 normalization of each parameter.
+        - `L2`: row-wise L2 normalization of each parameter (what TransE, RESCAL
+          and DistMult used to do in their `normalize_parameters` method).
+        - `L1_max`, `L2_max`: projection onto the L1 or L2 unit ball (norm at most 1).
+        - `unit_modulus`: complex coordinates of modulus 1.
+
+        `None` means no constraint (default).
+
+        It is also possible to add your own custom constraint function to the
+        configuration, in which case you should call
+        :func:`~Config.regularizer.constraint.register_name` to make sure it is
+        acknowledged as a valid constraint name.
+        """
+        return self._configuration.get("name", "None")
+
+    @name.setter
+    def name(self, name: str):
+        if name != "None":
+            assert name in self.supported_constraints, f"Unsupported constraint given. KGATE supports {', '.join(self.supported_constraints)} (or None) but got {name}. If you want to register a custom constraint name, use Config.regularizer.constraint.register_name()"
+        self._configuration["name"] = name
+
+    def register_name(self, name: str):
+        """
+        Register this name as a valid constraint function, and set it as the current constraint.
+
+        KGATE has a limited set of builtin constraint functions and validates
+        inputs against this list. To make sure your custom constraint passes
+        the sanitization checks, it needs to be registered as valid.
+
+        Arguments
+        ---------
+            name: str
+                The name of the constraint function to register.
+        """
+        if name not in self.supported_constraints:
+            self.supported_constraints.append(name)
+
+        self.name = name
+
+    @property
+    def params(self) -> str:
+        """
+        Which parameters to constrain.
+
+        Possible values are:
+        - `node`: only the node embeddings
+        - `edge`: only the edge embeddings
+        - `decoder`: the embedding-like parameters of the decoder (e.g. the TransH normal vectors and
+          the TransD projection vectors, see `kgate.normalizers.decoder_embedding_parameters`)
+        - `all`: the three above (decoders without embedding-like parameters are only affected
+          through their node and edge embeddings)
+        Several targets can be combined with "+", e.g. `node+decoder` or `node+edge`.
+
+        Defaults to `node`.
+        """
+        return self._configuration.get("params", "node")
+
+    @params.setter
+    def params(self, params: str):
+        try:
+            resolve_parameter_targets(params)
+        except ValueError as error:
+            raise AssertionError(f"Unsupported constraint parameters given: {error}") from error
+        self._configuration["params"] = params
+
+    @property
+    def frequency(self) -> str:
+        """
+        When the constraint is applied:
+        - `step`: after each optimizer step, so that every gradient is computed on parameters that
+          satisfy the constraint.
+        - `epoch`: at the end of each epoch. Cheaper, but the
+          parameters move away from the constraint during the epoch.
+
+        Defaults to `step`.
+        """
+        return self._configuration.get("frequency", "step")
+
+    @frequency.setter
+    def frequency(self, frequency: str):
+        assert frequency in ("step", "epoch"), f"The constraint frequency must be step or epoch, but got {frequency}."
+        self._configuration["frequency"] = frequency
+
+
+class Penalty_Configuration:
+    """
+    Penalty part of the regularizer configuration (`[model.regularizer.penalty]`).
+
+    The penalty is a differentiable term added to the loss, computed on the embeddings of the positive
+    triplets of each batch (see `kgate.regularizers.Penalty`).
+
+    This class is not meant to be used as a standalone, but to make access to
+    configuration parameter easier.
+
+    Arguments
+    ---------
+    penalty_configuration: dict
+        Dictionary containing only the penalty configuration.
+    """
+
+    def __init__(self, penalty_configuration: dict):
+        self._configuration = penalty_configuration
+        self.supported_penalties = SUPPORTED_PENALTIES
+
+    def __repr__(self):
+        config_repr = "\n".join([f"{key}: {value}" for key, value in self._configuration.items()])
+        return f"{self.__class__.__name__}\n{config_repr}\n"
+
+    @property
+    def name(self) -> str:
+        """
+        The penalty added to the loss:
+        - `L2`: squared L2 norm of the embeddings.
+        - `N3`: weighted nuclear 3-norm of Lacroix et al. 2018, the cubed moduli of the coordinates.
+        - `Lp`: sum of |x_i|^p, with the order given by `p`.
+
+        `None` means no penalty (default).
+        """
+        return self._configuration.get("name", "None")
+
+    @name.setter
+    def name(self, name: str):
+        assert name == "None" or name in self.supported_penalties, f"Unsupported penalty given. KGATE supports {', '.join(self.supported_penalties)} (or None) but got {name}."
+        self._configuration["name"] = name
+
+    @property
+    def weight(self) -> float:
+        """
+        The weight (lambda) of the penalty in the loss. Defaults to 0.
+        """
+        return self._configuration.get("weight", 0.0)
+
+    @weight.setter
+    def weight(self, weight: float):
+        assert weight >= 0, f"The penalty weight must be non-negative, but got {weight}."
+        self._configuration["weight"] = weight
+
+    @property
+    def params(self) -> str:
+        """
+        Which embeddings of the batch are penalized: `node` (heads and tails), `edge`, or `all` (both),
+        possibly combined with "+". The decoder parameters cannot be penalized.
+
+        Defaults to `all`.
+        """
+        return self._configuration.get("params", "all")
+
+    @params.setter
+    def params(self, params: str):
+        Penalty_Configuration.targets_of(params)
+        self._configuration["params"] = params
+
+    @property
+    def targets(self) -> set[str]:
+        """
+        The penalized embeddings, among "node" and "edge" (`params` resolved).
+        """
+        return Penalty_Configuration.targets_of(self.params)
+
+    @staticmethod
+    def targets_of(params: str) -> set[str]:
+        """
+        Resolve a penalty parameter selection into its targets ("node" and/or "edge"). "all" is both:
+        unlike the constraint and the normalizer, the penalty does not apply to the decoder parameters.
+
+        Raises
+        ------
+        AssertionError
+            The selection is invalid, or explicitly targets the decoder parameters.
+        """
+        try:
+            targets = resolve_parameter_targets(params)
+        except ValueError as error:
+            raise AssertionError(f"Unsupported penalty parameters given: {error}") from error
+        assert "decoder" not in str(params).split("+"), "A penalty applies to the node and edge embeddings of the batch, not to the decoder parameters."
+        return targets - {"decoder"}
+
+    @property
+    def p(self) -> float:
+        """
+        Order of the `Lp` penalty. Ignored by `L2` (p = 2) and `N3` (p = 3). Defaults to 2.
+        """
+        return self._configuration.get("p", 2.0)
+
+    @p.setter
+    def p(self, p: float):
+        assert p >= 1, f"The penalty order p must be at least 1, but got {p}."
+        self._configuration["p"] = p
+
+    @property
+    def reduction(self) -> str:
+        """
+        How the penalties of the triplets of the batch are aggregated: `mean` (default, as N3) or `sum`.
+        """
+        return self._configuration.get("reduction", "mean")
+
+    @reduction.setter
+    def reduction(self, reduction: str):
+        assert reduction in ("mean", "sum"), f"The penalty reduction must be mean or sum, but got {reduction}."
+        self._configuration["reduction"] = reduction
+
+
 class Regularizer_Configuration:
     """
-    Regularizer part of the main configuration.
+    Regularizer part of the main configuration (`[model.regularizer]`).
 
-    The regularizer is a model component initialized by the Architect after the
-    decoder. It is given a set of parameters to regularize and the function to
-    apply to them, and is applied through the trainer hooks (see
-    `kgate.modules.initialize_regularizer` and `Architect.apply_regularizer`).
-    It gathers what the decoders used to do in their `normalize_parameters`
-    method (e.g. L2-normalizing their node embeddings).
+    The regularizer has two optional parts, each with its own section:
+    - `constraint` (`[model.regularizer.constraint]`, see `Constraint_Configuration`): an in-place
+      projection of the parameters, after each optimizer step or at the end of each epoch.
+    - `penalty` (`[model.regularizer.penalty]`, see `Penalty_Configuration`): a term added to the loss.
+
+    The former flat keys (`[model.regularizer] name`, `params` and `frequency`) are read as the constraint
+    when the configuration is parsed (see `Configuration.migrate_regularizer_section`), and `name`,
+    `params` and `frequency` remain available here as aliases of the constraint ones.
 
     This class is not meant to be used as a standalone, but to make access to
     configuration parameter easier.
@@ -1076,84 +1695,49 @@ class Regularizer_Configuration:
 
     def __init__(self, regularizer_configuration: dict):
         self._configuration = regularizer_configuration
-        self.supported_regularizers = SUPPORTED_REGULARIZERS
-
-        # "None" means no regularizer. Any other name must be a supported
-        # regularizer function, or it is considered a custom function name.
-        if regularizer_configuration["name"] != "None" and regularizer_configuration["name"] not in self.supported_regularizers:
-            logging.warn(f"regularizer name {regularizer_configuration["name"]} is not a builtin KGATE regularizer function. It will be considered a custom function name.")
-            self.register_name(regularizer_configuration["name"])
+        self.constraint = Constraint_Configuration(regularizer_configuration.setdefault("constraint", {}))
+        self.penalty = Penalty_Configuration(regularizer_configuration.setdefault("penalty", {}))
 
     def __repr__(self):
-        config_repr = "\n".join([f"{key}: {value}" for key, value in self._configuration.items()])
-        return f"{self.__class__.__name__}\n{config_repr}\n"
+        return f"{self.__class__.__name__}\n{self.constraint!r}{self.penalty!r}"
 
+    # Aliases of the constraint parameters, from before the penalties were introduced
 
     @property
     def name(self) -> str:
-        """
-        The name of the regularizer function to apply.
-
-        When using builtin KGATE regularizer functions, possible values are:
-        - `L1`: row-wise L1 normalization of each parameter.
-        - `L2`: row-wise L2 normalization of each parameter (what TransE, RESCAL
-          and DistMult used to do in their `normalize_parameters` method).
-
-        `None` means no regularizer is initialized (default).
-
-        It is also possible to add your own custom regularizer function to the
-        configuration, in which case you should call
-        :func:`~Config.regularizer.register_name` to make sure it is
-        acknowledged as a valid regularizer name.
-
-        Defaults to None.
-        """
-        return self._configuration.get("name", "None")
+        """Alias of `constraint.name`."""
+        return self.constraint.name
 
     @name.setter
     def name(self, name: str):
-        if name != "None":
-            assert name in self.supported_regularizers, f"Unsupported regularizer given. KGATE supports {', '.join(SUPPORTED_REGULARIZERS)} (or None) but got {name}. If you want to register a custom regularizer name, use Config.regularizer.register_name()"
-        self._configuration["name"] = name
-
-    def register_name(self, name: str):
-        """
-        Register this name as a valid regularizer function.
-
-        Adds the given name to the list of supported regularizer functions and
-        sets it as the current regularizer name in the configuration.
-
-        KGATE has a limited set of builtin regularizer functions and validates
-        inputs against this list. To make sure your custom regularizer passes
-        the sanitization checks, it needs to be registered as valid.
-
-        Arguments
-        ---------
-            name: str
-                The name of the regularizer function to register.
-        """
-        self.supported_regularizers.append(name)
-
-        self.name = name
+        self.constraint.name = name
 
     @property
     def params(self) -> str:
-        """
-        Which parameters to regularize.
-
-        Possible values are:
-        - `node`: only the node embeddings
-        - `edge`: only the edge embeddings
-        - `all`: both
-
-        Defaults to `node`.
-        """
-        return self._configuration.get("params", "node")
+        """Alias of `constraint.params`."""
+        return self.constraint.params
 
     @params.setter
     def params(self, params: str):
-        assert params in SUPPORTED_REGULARIZER_PARAMS, f"Unsupported regularizer parameters given. KGATE supports {', '.join(SUPPORTED_REGULARIZER_PARAMS)} but got {params}."
-        self._configuration["params"] = params
+        self.constraint.params = params
+
+    @property
+    def frequency(self) -> str:
+        """Alias of `constraint.frequency`."""
+        return self.constraint.frequency
+
+    @frequency.setter
+    def frequency(self, frequency: str):
+        self.constraint.frequency = frequency
+
+    def register_name(self, name: str):
+        """Alias of `constraint.register_name`."""
+        self.constraint.register_name(name)
+
+    @property
+    def supported_regularizers(self) -> list[str]:
+        """Alias of `constraint.supported_constraints`."""
+        return self.constraint.supported_constraints
 
 
 class Normalizer_Configuration:
@@ -1286,7 +1870,10 @@ class Normalizer_Configuration:
         Possible values are:
         - `node`: only the node embeddings (head and tail)
         - `edge`: only the edge embeddings
-        - `all`: both
+        - `decoder`: the embedding-like parameters of the decoder
+        - `all`: the three above (decoders without embedding-like parameters are only affected
+          through their node and edge embeddings)
+        Several targets can be combined with "+", e.g. `node+decoder` or `node+edge`.
 
         Defaults to `all`.
         """
@@ -1317,7 +1904,7 @@ class Normalizer_Configuration:
     def validate_params(params: str):
         """
         Check that the given embedding selection is a valid normalizer
-        parameter (`node`, `edge` or `all`).
+        parameter (`node`, `edge`, `all` or `decoder`, possibly combined with "+").
 
         Arguments
         ---------
@@ -1329,7 +1916,10 @@ class Normalizer_Configuration:
         AssertionError
             If the selection is not supported.
         """
-        assert params in SUPPORTED_NORMALIZER_PARAMS, f"Unsupported normalizer parameters given. KGATE supports {', '.join(SUPPORTED_NORMALIZER_PARAMS)} but got {params}."
+        try:
+            resolve_parameter_targets(params)
+        except ValueError as error:
+            raise AssertionError(f"Unsupported normalizer parameters given: {error}") from error
 
     @staticmethod
     def validate_normalization_name(name: str, supported_normalizers: List[str]):
@@ -1391,6 +1981,10 @@ class Loss_Configuration:
         - Margin: a pairwise margin ranking loss which encourages the scores of positive triplets
         to exceed the scores of negative triplets.
         - BCE: a binary cross-entropy loss that treats link prediction as a binary classification problem.
+        - Logistic: the logistic (soft margin) loss log(1 + exp(-label * score)), the same objective as BCE
+          computed from the logits.
+        - Reconstruction: the squared reconstruction error of RESCAL (Nickel et al. 2011).
+        - SelfAdversarial: the self-adversarial negative sampling loss of RotatE (Sun et al. 2019).
 
         Defaults to Margin
         """
@@ -1424,20 +2018,37 @@ class Loss_Configuration:
         self.name = name
 
     @property
-    def margin(self) -> int:
+    def margin(self) -> float:
         """
-        Margin value when using a Margin Loss.
+        Margin value when using the Margin or SelfAdversarial loss.
 
-        The margin loss is only used with translational decoders.
-        This is ignored for non-translational decoders.
+        For the Margin loss, the value by which the positive scores must exceed the negative scores.
+        For the SelfAdversarial loss, the fixed margin gamma subtracted from the distance of each triplet.
+        Ignored by the other losses.
 
         Default is 1.
         """
         return self._configuration.get("margin", 1)
 
     @margin.setter
-    def margin(self, margin: int) -> int:
+    def margin(self, margin: float):
         self._configuration["margin"] = margin
+
+    @property
+    def adversarial_temperature(self) -> float:
+        """
+        Sampling temperature alpha of the negative triplets, only for the SelfAdversarial loss.
+
+        0 gives the same weight to every negative triplet.
+
+        Default is 1.0.
+        """
+        return self._configuration.get("adversarial_temperature", 1.0)
+
+    @adversarial_temperature.setter
+    def adversarial_temperature(self, temperature: float):
+        assert temperature >= 0, f"The adversarial temperature must be non-negative, but got {temperature}"
+        self._configuration["adversarial_temperature"] = temperature
 
     @property
     def reduction(self) -> str:

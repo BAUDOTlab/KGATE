@@ -41,7 +41,7 @@ from .inference import EdgeInference, NodeInference
 from .initializers import *
 from .knowledgegraph import KnowledgeGraph
 from .preprocessing import SUPPORTED_SEPARATORS, prepare_knowledge_graph
-from .regularizers import REGULARIZER_FUNCTIONS, Regularizer
+from .regularizers import Regularizer
 from .normalizers import NORMALIZER_FUNCTIONS, Normalizer
 from .samplers import (
     BernoulliNegativeSampler,
@@ -524,10 +524,14 @@ class Architect(Module):
                                                 self.knowledge_graph,
                                                 self.node_embedding_dimensions,
                                                 self.edge_embedding_dimensions,
-                                                self.device)
+                                                self.device,
+                                                normalizer_configuration = self.configuration.normalizer,
+                                                initializer_configuration = self.configuration.initializer)
 
         logging.info("Initializing loss...")
-        self.loss = self.loss or initialize_loss(self.configuration.loss)
+        self.loss = self.loss or initialize_loss(self.configuration.loss,
+                                                 decoder = self.decoder,
+                                                 negative_triplet_count = negative_triplets_per_triplet(self.configuration.negative_sampler))
 
         logging.info("Initializing encoder...")
         self.encoder = self.encoder or initialize_encoder(self.configuration.encoder, self.knowledge_graph, self.encoder_edge_embedding_dimensions)
@@ -549,10 +553,10 @@ class Architect(Module):
                                                         inplace = True)
 
         logging.info("Initializing regularizer...")
-        self.regularizer = self.regularizer or initialize_regularizer(self.configuration.regularizer, self.knowledge_graph)
+        self.regularizer = self.regularizer or initialize_regularizer(self.configuration.regularizer, self.knowledge_graph, self.decoder)
 
         logging.info("Initializing normalizer...")
-        self.normalizer = self.normalizer or initialize_normalizer(self.configuration.normalizer, self.knowledge_graph)
+        self.normalizer = self.normalizer or initialize_normalizer(self.configuration.normalizer, self.knowledge_graph, self.decoder)
         # Run the first normalization of the parameters. This operation not yet tracked by the 
         # optimizer
         self.normalizer.normalize(self.knowledge_graph.node_embeddings, self.knowledge_graph.edge_embeddings, mode = "initial")
@@ -594,7 +598,9 @@ class Architect(Module):
             * Metrics logging at each epoch, in the `training_metrics.csv` output file.
             * Application of the training normalizer at the
               beginning of each epoch.
-            * Application of the regularizer at the end of each epoch
+            * Application of the regularizer: its penalty is added to the loss of each batch, and its
+              constraint is applied after each optimizer step or at the end of each epoch
+              (`[model.regularizer.constraint] frequency`)
 
 
         Arguments
@@ -687,11 +693,12 @@ class Architect(Module):
         elif self.checkpoints_directory.exists() and len(os.listdir(self.checkpoints_directory)) > 0:
             shutil.rmtree(self.checkpoints_directory)
 
-        # Apply the configured normalizer at the beginning of each epoch if there is no encoder
-        if self.encoder == None:
-            trainer.add_event_handler(Events.EPOCH_STARTED, self.apply_normalizer)
-        # Apply the configured regularizer at the end of every epoch 
-        trainer.add_event_handler(Events.EPOCH_COMPLETED, self.apply_regularizer)
+        # Apply the configured normalizer at the beginning of each epoch (with an encoder, the node and
+        # edge embeddings are normalized in the forward pass, and only the decoder parameters here)
+        trainer.add_event_handler(Events.EPOCH_STARTED, self.apply_normalizer)
+        # Apply the constraint of the regularizer at the end of every epoch, if configured so (with the
+        # "step" frequency, it is applied in `process_batch` after each optimizer step)
+        trainer.add_event_handler(Events.EPOCH_COMPLETED, self.apply_epoch_constraint)
         #trainer.add_event_handler(Events.EPOCH_COMPLETED, self.clean_memory)
         trainer.add_event_handler(Events.EPOCH_COMPLETED, self.update_scheduler)
 
@@ -891,7 +898,8 @@ class Architect(Module):
         -------
         
         **predictions** *(pd.DataFrame)*
-        : A DataFrame containing the prediction alongside their score.
+        : A DataFrame with `top_k` rows per query, ranked from best to worst score: the two known
+        : columns among `head`, `tail` and `edge`, the `Prediction` (node ID or edge name) and its `Score`.
         
         Notes
         -----
@@ -937,15 +945,24 @@ class Architect(Module):
             # candidates are ranked by their SpherE score and the known
             # (true) candidates are not filtered out (set retrieval).
             sphere_embeddings = self.configuration.decoder.sphere_embeddings,
+            # Same normalization between the encoder and the decoder as during training
+            normalizer = self.normalizer if self.encoder is not None else None,
+            mixed_precision = self.mixed_precision,
         )
 
-        index_to_node = {value: key for key, value in self.knowledge_graph.node_to_index.items()}
-        prediction_index = predictions.reshape(-1)
-        prediction_names = np.vectorize(index_to_node.get)(prediction_index)
+        # Map the predicted indices back to node IDs or edge names
+        index_mapping = self.knowledge_graph.edge_to_index if do_edges_inference else self.knowledge_graph.node_to_index
+        index_to_name = {value: key for key, value in index_mapping.items()}
+        prediction_names = np.vectorize(index_to_name.get, otypes = [object])(predictions.reshape(-1).numpy())
 
-        scores = scores.reshape(-1)
-        
-        return pd.DataFrame({"Prediction":prediction_names,"Score":scores})
+        # Repeat each query once per prediction, so that each row is a full triplet
+        known_columns = {"head": heads, "tail": tails, "edge": edges}
+        query_columns = {name: np.repeat(np.asarray(values, dtype = object), top_k)
+                         for name, values in known_columns.items() if len(values) > 0}
+
+        return pd.DataFrame({**query_columns,
+                             "Prediction": prediction_names,
+                             "Score": scores.reshape(-1).numpy()})
 
 
     def load_checkpoint(self, path: Path) -> dict:
@@ -1211,9 +1228,22 @@ class Architect(Module):
 
         # The loss is computed in float32 for numerical stability
         loss = self.loss(positive_scores.float(), negative_scores.float())
+
+        # Penalty of the regularizer (`[model.regularizer.penalty]`), on the embeddings of the positive
+        # triplets as given to the decoder (the encoder output when there is an encoder)
+        if self.regularizer is not None and self.regularizer.penalty is not None:
+            loss = loss + self.regularizer.penalty_term(
+                head_embeddings = node_embeddings[batch[0]].float(),
+                tail_embeddings = node_embeddings[batch[1]].float(),
+                edge_embeddings = self.knowledge_graph.edge_embeddings[batch[2]].float())
+
         loss.backward()
 
         self.optimizer.step()
+        # Constraint of the regularizer applied after each optimizer step
+        # (`[model.regularizer.constraint] frequency = "step"`)
+        if self.regularizer is not None and self.regularizer.frequency == "step":
+            self.apply_constraint()
 
         return loss
 
@@ -1358,38 +1388,50 @@ class Architect(Module):
         return embedding_dictionnary
 
 
-    def apply_regularizer(self):
+    def apply_epoch_constraint(self):
         """
-        Apply the configured regularizer to the parameters it was given.
+        End of epoch trainer hook to apply the constraint of the regularizer if its frequency is "epoch".
+        """
+        if self.regularizer is not None and self.regularizer.frequency == "epoch":
+            self.apply_constraint()
 
-        This is the entry point of the regularizer trainer hooks: it is called
-        at the end of every epoch, and before the training and test procedures.
-        It is a no-op if no regularizer was configured
-        (`[model.regularizer] name = "None"`, the default), in which case
-        nothing is changed.
 
-        The regularizer itself is initialized after the decoder in
-        `initialize_model`, and is given the set of parameters to regularize
-        and the function to apply to them (see `initialize_regularizer`).
+    def apply_constraint(self):
+        """
+        Apply the constraint of the regularizer to the parameters it was given, whatever its frequency.
+
+        It is called after each optimizer step (`process_batch`) or at the end of each epoch
+        (`apply_epoch_constraint`), depending on `[model.regularizer.constraint] frequency`.
+        It is a no-op without a constraint (`[model.regularizer.constraint] name = "None"`, the default).
+
+        The regularizer is initialized after the decoder in `initialize_model` (see `initialize_regularizer`).
         """
         if self.regularizer is None:
             return
 
-        self.regularizer()
+        self.regularizer.constrain()
 
-        logging.debug(f"Applied regularizer to the configured parameters.")
+        logging.debug(f"Applied the constraint to the configured parameters.")
+
+    # Former names, from before the regularizer had a penalty
+    apply_regularizer = apply_constraint
+    apply_epoch_regularizer = apply_epoch_constraint
 
 
     def apply_normalizer(self):
         """
-        Apply the configured normalizer to the whole-graph embeddings, in place.
+        Apply the configured normalizer to the whole-graph embeddings and the decoder parameters, in place.
 
-        If there is an encoder, this function does nothing.
+        If there is an encoder, the node and edge embeddings are normalized in the forward pass instead,
+        so only the decoder parameters (`decoder` target) are normalized here.
         """
-        if self.normalizer is None or self.encoder is not None:
+        if self.normalizer is None:
             return
 
-        self.normalizer.normalize(self.knowledge_graph.node_embeddings, self.knowledge_graph.edge_embeddings, mode="training")
+        self.normalizer.normalize(self.knowledge_graph.node_embeddings,
+                                  self.knowledge_graph.edge_embeddings,
+                                  mode = "training",
+                                  graph = self.encoder is None)
 
         logging.debug(f"Applied normalizer to the configured parameters.")
 

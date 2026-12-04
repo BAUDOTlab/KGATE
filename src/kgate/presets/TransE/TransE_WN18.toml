@@ -1,0 +1,21 @@
+# Configuration preset for the TransE decoder on the WN18 Knowledge Graph according to Bordes et al. 2013: https://papers.nips.cc/paper/2013/hash/1cecc7a77928ca8133fa24680a88d2f9-Abstract.html
+# The minibatch size is not reported in the paper.
+preset_weight = 5
+
+[preprocessing]
+run_preprocessing = false
+
+[model]
+node_embedding_dimensions = 20
+edge_embedding_dimensions = 20
+
+[model.decoder]
+name = "TransE"
+
+dissimilarity = "L1"
+
+[model.loss]
+margin = 2
+
+[optimizer.params]
+learning_rate = 0.01
