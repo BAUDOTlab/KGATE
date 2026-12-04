@@ -1,0 +1,22 @@
+# Configuration preset for the TransH decoder on the FB15k Knowledge Graph according to Wang et al. 2014: https://ojs.aaai.org/index.php/AAAI/article/view/8870
+# Link prediction configuration with "bern" sampling (the paper's C = 1.0 is not available in KGATE).
+preset_weight = 5
+
+[preprocessing]
+run_preprocessing = false
+
+[model]
+node_embedding_dimensions = 100
+edge_embedding_dimensions = 100
+
+[model.decoder]
+name = "TransH"
+
+[model.loss]
+margin = 0.25
+
+[optimizer.params]
+learning_rate = 0.005
+
+[training]
+train_batch_size = 4800

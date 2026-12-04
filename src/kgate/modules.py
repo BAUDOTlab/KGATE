@@ -11,6 +11,7 @@ normalizer, optimizer, negative sampler, learning rate scheduler, evaluator).
 """
 import logging
 import warnings
+from functools import partial
 from pathlib import Path
 from typing import Any, Callable, Literal, Tuple
 
@@ -25,6 +26,8 @@ from .config import (
     Decoder_Configuration,
     Loss_Configuration,
     Regularizer_Configuration,
+    Constraint_Configuration,
+    Penalty_Configuration,
     Normalizer_Configuration,
     Optimizer_Configuration,
     Sampler_Configuration,
@@ -48,13 +51,13 @@ from .decoders import (
     TransR,
     TorusE,
 )
-from .encoders import GATEncoder, GCNEncoder
+from .encoders import GATEncoder, GCNEncoder, RGCNEncoder
 from .evaluators import LinkPredictionEvaluator, TripletClassificationEvaluator
 from .initializers import FeatureInitializer, Initializer, Node2VecInitializer
 from .knowledgegraph import KnowledgeGraph
-from .loss import BinaryCrossEntropyLoss, KGE_Loss, MarginLoss
-from .regularizers import REGULARIZER_FUNCTIONS, Regularizer
-from .normalizers import NORMALIZER_FUNCTIONS, Normalizer
+from .loss import BinaryCrossEntropyLoss, KGE_Loss, LogisticLoss, MarginLoss, SelfAdversarialLoss
+from .regularizers import CONSTRAINT_FUNCTIONS, Constraint, Penalty, Regularizer
+from .normalizers import NORMALIZER_FUNCTIONS, Normalizer, decoder_embedding_parameters, resolve_parameter_targets
 from .samplers import (
     BernoulliNegativeSampler,
     MixedNegativeSampler,
@@ -62,6 +65,29 @@ from .samplers import (
     PositionalNegativeSampler,
     UniformNegativeSampler,
 )
+
+
+def random_initializer(configuration: Initializer_Configuration) -> Initializer:
+    """
+    Create the random initializer described by the configuration: the random distribution (and its
+    parameters) of the node embeddings, the edge embeddings and the decoder parameters.
+
+    Arguments
+    ---------
+    **configuration** *(Initializer_Configuration)*
+    : The initializer configuration.
+
+    Returns
+    -------
+    **initializer** *(Initializer)*
+    : The random initializer.
+    """
+    return Initializer(node_distribution = configuration.random_distribution,
+                       node_parameters = configuration.distribution_parameters,
+                       edge_distribution = configuration.edge_random_distribution,
+                       edge_parameters = configuration.edge_distribution_parameters,
+                       decoder_distribution = configuration.decoder_random_distribution,
+                       decoder_parameters = configuration.decoder_distribution_parameters)
 
 
 def initialize_initializer(configuration: Initializer_Configuration,
@@ -104,7 +130,7 @@ def initialize_initializer(configuration: Initializer_Configuration,
     """
     match configuration.name:
         case "Random":
-            initializer = Initializer()
+            initializer = random_initializer(configuration)
         case "Feature":
             initializer = FeatureInitializer() #TODO
         case "Node2Vec":
@@ -119,6 +145,9 @@ def initialize_initializer(configuration: Initializer_Configuration,
         case _:
             raise NotImplementedError(f"The requested initializer {configuration.name} is not implemented.")
     
+    # The other initializers fall back on the configured random distributions
+    # (e.g. for the node types without features)
+    initializer.distributions = random_initializer(configuration).distributions
     logging.info(f"Using the {configuration.name} initializer")
     return initializer
 
@@ -126,14 +155,14 @@ def initialize_initializer(configuration: Initializer_Configuration,
 def initialize_encoder(configuration: Encoder_Configuration,
                        knowledge_graph: KnowledgeGraph,
                        encoder_node_embedding_dimensions: int,
-                       encoder_name: Literal["GCN", "GAT", "Node2Vec", ""] = "",
+                       encoder_name: Literal["GCN", "GAT", "RGCN", "Node2Vec", ""] = "",
                        gnn_layers: int = 0
-                       ) -> GCNEncoder | GATEncoder | None:
+                       ) -> GCNEncoder | GATEncoder | RGCNEncoder | None:
     """
     Create and initialize the encoder object according to the configuration or arguments.
 
     The encoder is created from PyG encoding layers. Currently, the implemented encoders 
-    are a random initialization, **GCN** [1]_, **GAT** [2]_. See the encoder class for a detailed
+    are a random initialization, **GCN** [1]_, **GAT** [2]_, **RGCN** [3]_. See the encoder class for a detailed
     explanation of the encoders.
 
     If both configuration and arguments are given, the arguments take priority.
@@ -180,15 +209,38 @@ def initialize_encoder(configuration: Encoder_Configuration,
     if gnn_layers == 0:
         gnn_layers = configuration.gnn_layers
 
-    edge_types = knowledge_graph.triplet_types
+    # Only the triplet types that occur in the graph: the negative samplers register every
+    # (head type, edge, tail type) combination in `triplet_types` for corrupted triplets, and
+    # an encoder created after them (e.g. in `Architect.load_best_model`) would otherwise not
+    # match the one created for training.
+    present_triplet_types = set(knowledge_graph.graphindices[3].unique().tolist()) if knowledge_graph.triplet_count > 0 else set()
+    edge_types = [triplet_type for index, triplet_type in enumerate(knowledge_graph.triplet_types)
+                  if index in present_triplet_types]
 
     device: torch.device | str = "cuda" if torch.cuda.is_available() else "cpu"
 
+    # The fused encoders need the input dimensions: use the existing node embeddings if they are
+    # already initialized, otherwise the encoder dimensions (as produced by the default initializer).
+    input_dimensions = encoder_node_embedding_dimensions
+    embeddings = getattr(knowledge_graph, "embeddings", None)
+    if embeddings is not None and hasattr(embeddings, "node_embeddings") and len(embeddings.node_embeddings) > 0:
+        input_dimensions = embeddings.node_embeddings[0].shape[1]
+    group_by = configuration.group_by if configuration is not None else "triplet_type"
+
     match encoder_name:
         case "GCN": 
-            encoder = GCNEncoder(edge_types, encoder_node_embedding_dimensions, gnn_layers, device=device)
+            encoder = GCNEncoder(edge_types, encoder_node_embedding_dimensions, gnn_layers, group_by = group_by,
+                                 input_dimensions = input_dimensions, device = device)
         case "GAT":
-            encoder = GATEncoder(edge_types, encoder_node_embedding_dimensions, gnn_layers, device=device)
+            encoder = GATEncoder(edge_types, encoder_node_embedding_dimensions, gnn_layers, group_by = group_by,
+                                 input_dimensions = input_dimensions, device = device)
+        case "RGCN":
+            encoder = RGCNEncoder(edge_types,
+                                  encoder_node_embedding_dimensions,
+                                  gnn_layers,
+                                  num_bases = configuration.rgcn_num_bases if configuration is not None else None,
+                                  input_dimensions = input_dimensions,
+                                  device = device)
         case _:
             encoder = None
             logging.warning(f"Unrecognized encoder {encoder_name}, will not use any.")
@@ -203,7 +255,9 @@ def initialize_decoder(configuration: Decoder_Configuration,
                        device: torch.device,
                        decoder_name: str = "",
                        dissimilarity: Literal["L1", "L2", "torus_L1", "torus_L2", "torus_eL2", ""] = "",
-                       filter_count: int = None
+                       filter_count: int = None,
+                       normalizer_configuration: Normalizer_Configuration | None = None,
+                       initializer_configuration: Initializer_Configuration | None = None
                        ) -> BilinearDecoder | ConvolutionalDecoder | TranslationalDecoder:
     """
     Create and initialize the decoder object according to the configuration or arguments.
@@ -258,6 +312,14 @@ def initialize_decoder(configuration: Decoder_Configuration,
     **filter_count** *(int, default to None)*
     : Number of convolution filters, only for the ConvKB decoder.
 
+    **normalizer_configuration** *(Normalizer_Configuration, optional)*
+    : The normalizer configuration, only used by the TransR decoder: its training normalization
+    : is applied to the projected node embeddings when it targets the nodes.
+
+    **initializer_configuration** *(Initializer_Configuration, optional)*
+    : The initializer configuration: its decoder random distribution initializes the parameters
+    : created by the TransH, TransR, TransD and RESCAL decoders.
+
     Raises
     ------
     
@@ -275,24 +337,32 @@ def initialize_decoder(configuration: Decoder_Configuration,
         decoder_name = configuration.name
     if dissimilarity == "":
         dissimilarity = configuration.dissimilarity
-    if filter_count == 0:
+    if not filter_count:
         filter_count = configuration.filter_count
     # SpherE (Li et al. 2024) sphere-embedding parameters, only used by the
     # TransR and RotatE decoders (ignored by the others).
     sphere_embeddings = configuration.sphere_embeddings
     sphere_alpha = configuration.sphere_alpha
     sphere_beta = configuration.sphere_beta
+    decoder_initializer = random_initializer(initializer_configuration) if initializer_configuration is not None else None
 
     # Translational models
     match decoder_name:
         case "TransE":
-            decoder = TransE(dissimilarity_type = dissimilarity)
+            decoder = TransE(dissimilarity_type = dissimilarity, squared_l2 = configuration.squared_l2)
         case "TransH":
             decoder = TransH(embedding_dimensions = node_embedding_dimensions,
                             node_count = knowledge_graph.node_count,
                             edge_count = knowledge_graph.edge_count,
-                            device = device)
+                            device = device,
+                            initializer = decoder_initializer,
+                            squared_l2 = configuration.squared_l2)
         case "TransR":
+            projection_normalization = None
+            if (normalizer_configuration is not None
+                and normalizer_configuration.training_normalization != "None"
+                and "node" in resolve_parameter_targets(normalizer_configuration.training_parameters)):
+                projection_normalization = NORMALIZER_FUNCTIONS[normalizer_configuration.training_normalization]
             decoder = TransR(node_embedding_dimensions = node_embedding_dimensions,
                             edge_embedding_dimensions = edge_embedding_dimensions, 
                             node_count = knowledge_graph.node_count, 
@@ -300,13 +370,19 @@ def initialize_decoder(configuration: Decoder_Configuration,
                             device = device,
                             sphere_embeddings = sphere_embeddings,
                             alpha = sphere_alpha,
-                            beta = sphere_beta)
+                            beta = sphere_beta,
+                            dissimilarity_type = dissimilarity,
+                            projection_normalization = projection_normalization,
+                            initializer = decoder_initializer,
+                            squared_l2 = configuration.squared_l2)
         case "TransD":
             decoder = TransD(node_embedding_dimensions = node_embedding_dimensions,
                             edge_embedding_dimensions = edge_embedding_dimensions, 
                             node_count = knowledge_graph.node_count, 
                             edge_count = knowledge_graph.edge_count,
-                            device = device)
+                            device = device,
+                            initializer = decoder_initializer,
+                            squared_l2 = configuration.squared_l2)
         case "TorusE":
             decoder = TorusE(dissimilarity_type = dissimilarity)
         case "RotatE":
@@ -321,7 +397,8 @@ def initialize_decoder(configuration: Decoder_Configuration,
             decoder = RESCAL(embedding_dimensions = node_embedding_dimensions,
                             node_count = knowledge_graph.node_count,
                             edge_count = knowledge_graph.edge_count,
-                            device = device)
+                            device = device,
+                            initializer = decoder_initializer)
         case "DistMult":
             decoder = DistMult(embedding_dimensions = node_embedding_dimensions,
                             node_count = knowledge_graph.node_count,
@@ -345,10 +422,39 @@ def initialize_decoder(configuration: Decoder_Configuration,
     return decoder.to(device)
 
 
+def negative_triplets_per_triplet(configuration: Sampler_Configuration) -> int:
+    """
+    Number of negative triplets the configured negative sampler generates for each positive triplet.
+
+    The Positional sampler always generates one, the Mixed sampler generates
+    `negative_triplet_count` with both the Uniform and Bernoulli samplers plus one with the
+    Positional sampler, and the other samplers generate `negative_triplet_count`.
+
+    Arguments
+    ---------
+    **configuration** *(Sampler_Configuration)*
+    : The negative sampler configuration.
+
+    Returns
+    -------
+    **count** *(int)*
+    : The number of negative triplets per positive triplet.
+    """
+    match configuration.name:
+        case "Positional":
+            return 1
+        case "Mixed":
+            return 2 * configuration.negative_triplet_count + 1
+        case _:
+            return configuration.negative_triplet_count
+
+
 def initialize_loss(configuration: Loss_Configuration,
                     loss_name: str = "",
-                    margin: int = -1,
-                    reduction: str = ""
+                    margin: float = -1,
+                    reduction: str = "",
+                    decoder: nn.Module | None = None,
+                    negative_triplet_count: int = 1
                     ) -> KGE_Loss:
     """
     Creates and initializes the Loss object.
@@ -362,15 +468,30 @@ def initialize_loss(configuration: Loss_Configuration,
     : The Architect's configuration.
     
     **loss_name** *(str)*
-    : The name of the loss function. Currently supported losses are `Margin` and `BCE`
+    : The name of the loss function. Currently supported losses are `Margin`, `BCE`, `Logistic`,
+    : `Reconstruction` and `SelfAdversarial`. `Reconstruction` is the squared reconstruction
+    : error of RESCAL, and is implemented by the decoder itself (see `RESCAL.reconstruction_loss`).
 
-    **margin** *(int)*
-    : Only for margin loss, the value by which the positive scores must
-    : exceed the negative scores.
+    **margin** *(float)*
+    : For the margin loss, the value by which the positive scores must exceed the negative
+    : scores. For the self-adversarial loss, the fixed margin gamma.
 
     **reduction** *(str)*
     : How the loss of each elements is aggregated into a single value.
     : Options are `mean` and `sum`.
+
+    **decoder** *(torch.nn.Module, optional)*
+    : The decoder, required by the losses it implements (`Reconstruction`).
+
+    **negative_triplet_count** *(int, default to 1)*
+    : Number of negative triplets the negative sampler generates for each positive triplet,
+    : required by the `SelfAdversarial` loss (see `negative_triplets_per_triplet`).
+
+    Raises
+    ------
+
+    **ValueError**
+    : The `Reconstruction` loss is requested with a decoder that does not implement it.
     """
     if loss_name == "":
         loss_name = configuration.name
@@ -386,6 +507,17 @@ def initialize_loss(configuration: Loss_Configuration,
             loss.add_term(MarginLoss(margin, reduction))
         case "BCE":
             loss.add_term(BinaryCrossEntropyLoss(reduction))
+        case "Logistic":
+            loss.add_term(LogisticLoss(reduction))
+        case "Reconstruction":
+            if decoder is None or not hasattr(decoder, "reconstruction_loss"):
+                raise ValueError(f"The Reconstruction loss is implemented by the RESCAL decoder only, but got {type(decoder).__name__}.")
+            loss.add_term(partial(decoder.reconstruction_loss, reduction = reduction))
+        case "SelfAdversarial":
+            loss.add_term(SelfAdversarialLoss(margin,
+                                              configuration.adversarial_temperature,
+                                              negative_triplet_count,
+                                              reduction))
         case _:
             raise NotImplementedError(f"The requested loss {loss_name} is not implemented.")
 
@@ -393,56 +525,103 @@ def initialize_loss(configuration: Loss_Configuration,
 
 
 def initialize_regularizer(configuration: Regularizer_Configuration,
-                           knowledge_graph: KnowledgeGraph) -> Regularizer | None:
+                           knowledge_graph: KnowledgeGraph,
+                           decoder: nn.Module | None = None) -> Regularizer | None:
     """
-    Initialize the regularizer according to the configuration.
-
+    Initialize the regularizer according to the configuration: its constraint
+    (`[model.regularizer.constraint]`) and its penalty (`[model.regularizer.penalty]`).
 
     Arguments
     ---------
     
-    **configuration** *(Configuration)*
-    : The Architect's configuration.
+    **configuration** *(Regularizer_Configuration)*
+    : The regularizer configuration.
     
     **knowledge_graph** *(KnowledgeGraph)*
     : The Architect's knowledge graph (its node and edge embeddings are the
-      parameters that can be regularized).
+      parameters that can be constrained).
+
+    **decoder** *(torch.nn.Module, optional)*
+    : The decoder, whose embedding-like parameters are constrained with the `decoder` target
+    : (see `kgate.normalizers.decoder_embedding_parameters`), and whose complex embeddings
+    : (`embedding_spaces = 2`) are penalized on their moduli by the N3 penalty.
     
     Returns
     -------
     
     **regularizer** *(Regularizer or None)*
-    : The initialized regularizer, or None if no regularizer is configured
-      (`[model.regularizer] name = "None"`, the default).
+    : The initialized regularizer, or None if neither a constraint nor a penalty is configured
+      (the default).
     
     Raises
     ------
     
     **KeyError**
-    : If the configured regularizer name is not a known function.
-    
+    : If the configured constraint name is not a known function.
     """
-    if configuration.name == "None":
+    constraint = initialize_constraint(configuration.constraint, knowledge_graph, decoder)
+    penalty = initialize_penalty(configuration.penalty, decoder)
+    if constraint is None and penalty is None:
         logging.info("No regularizer configured. Skipping.")
         return None
 
-    func = REGULARIZER_FUNCTIONS[configuration.name]
-
-    # Build the set of parameters to regularize, according to the configuration
-    params: list[nn.Parameter] = []
-    if configuration.params in ("node", "all"):
-        params.extend(knowledge_graph.node_embeddings)
-    if configuration.params in ("edge", "all"):
-        params.append(knowledge_graph.edge_embeddings)
-
-    regularizer = Regularizer(params = params, func = func)
+    regularizer = Regularizer(constraint = constraint, penalty = penalty)
     logging.info(f"Regularizer initialized: {regularizer}")
 
     return regularizer
 
 
+def initialize_constraint(configuration: Constraint_Configuration,
+                          knowledge_graph: KnowledgeGraph,
+                          decoder: nn.Module | None = None) -> Constraint | None:
+    """
+    Initialize the constraint of the regularizer, or None if `[model.regularizer.constraint] name` is "None".
+
+    See `initialize_regularizer` for the arguments.
+    """
+    if configuration.name == "None":
+        return None
+
+    func = CONSTRAINT_FUNCTIONS[configuration.name]
+
+    # Build the set of parameters to constrain, according to the configuration
+    targets = resolve_parameter_targets(configuration.params)
+    params: list[nn.Parameter] = []
+    if "node" in targets:
+        params.extend(knowledge_graph.node_embeddings)
+    if "edge" in targets:
+        params.append(knowledge_graph.edge_embeddings)
+    if "decoder" in targets:
+        decoder_parameters = decoder_embedding_parameters(decoder)
+        # "all" includes the decoder parameters when there are some: only warn when they are explicitly requested
+        if not decoder_parameters and "decoder" in str(configuration.params).split("+"):
+            logging.warning(f"The constraint targets the decoder parameters, but the {type(decoder).__name__} decoder has none.")
+        params.extend(decoder_parameters)
+
+    return Constraint(params = params, func = func, frequency = configuration.frequency)
+
+
+def initialize_penalty(configuration: Penalty_Configuration,
+                       decoder: nn.Module | None = None) -> Penalty | None:
+    """
+    Initialize the penalty of the regularizer, or None if `[model.regularizer.penalty] name` is "None".
+
+    See `initialize_regularizer` for the arguments.
+    """
+    if configuration.name == "None":
+        return None
+
+    return Penalty(name = configuration.name,
+                   weight = configuration.weight,
+                   targets = configuration.targets,
+                   p = configuration.p,
+                   reduction = configuration.reduction,
+                   complex_embeddings = getattr(decoder, "embedding_spaces", 1) == 2)
+
+
 def initialize_normalizer(configuration: Normalizer_Configuration,
-                          knowledge_graph: KnowledgeGraph) -> Normalizer | None:
+                          knowledge_graph: KnowledgeGraph,
+                          decoder: nn.Module | None = None) -> Normalizer | None:
     """
     Initialize the normalizer according to the configuration.
 
@@ -456,6 +635,10 @@ def initialize_normalizer(configuration: Normalizer_Configuration,
     **knowledge_graph** *(KnowledgeGraph)*
     : The Architect's knowledge graph (its node and edge embeddings are the
       embeddings that can be normalized).
+
+    **decoder** *(torch.nn.Module, optional)*
+    : The decoder, whose embedding-like parameters are normalized with the `decoder` target
+    : (see `kgate.normalizers.decoder_embedding_parameters`).
     
     Returns
     -------
@@ -478,7 +661,8 @@ def initialize_normalizer(configuration: Normalizer_Configuration,
             initial_normalization = initial_normalization,
             training_normalization = training_normalization,
             initial_targets = configuration.initial_parameters,
-            training_targets = configuration.training_parameters
+            training_targets = configuration.training_parameters,
+            decoder_parameters = decoder_embedding_parameters(decoder)
             )
     logging.info(f"Normalizer initialized (initial: {configuration.initial_normalization} on {configuration.initial_parameters}, training: {configuration.training_normalization} on {configuration.training_parameters})")
 
@@ -721,6 +905,7 @@ def initialize_evaluator(configuration: Evaluation_Configuration,
                     encoder = architect.encoder,
                     decoder = architect.decoder,
                     normalizer = architect.normalizer,
+                    mixed_precision = getattr(architect, "mixed_precision", False),
                 )
             else:
                 evaluator = TripletClassificationEvaluator(

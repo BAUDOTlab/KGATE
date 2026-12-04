@@ -17,6 +17,11 @@
 
 ```
 
+### forward_homogeneous
+```{autodoc2-object} kgate.encoders.GNN.forward_homogeneous
+
+```
+
 ---
 
 ## GATEncoder
@@ -33,3 +38,17 @@
 
 ---
 
+
+## RGCNEncoder
+```{autodoc2-object} kgate.encoders.RGCNEncoder.__init__
+
+```
+
+---
+
+## HeteroGNN
+```{autodoc2-object} kgate.encoders.HeteroGNN
+
+```
+
+---

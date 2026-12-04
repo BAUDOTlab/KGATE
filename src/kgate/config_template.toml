@@ -13,6 +13,20 @@ output_directory = ""
 
 verbose = true
 
+# Presets are sets of hyperparameters reproducing published models (see the kgate/presets directory).
+# They only fill in the parameters that are not set inline or in this configuration file.
+# Multiple presets can be selected, and are applied sequentially by increasing weight,
+# each one overwriting the previous ones where they conflict:
+# base model (e.g. "TransE") -> model on a specific graph (e.g. "TransE_FB15k", or "FB15k"
+# for short) -> library compatibility ("TorchKGE", "PyKEEN", "PyG", "AmpliGraph" or "DGL-KE").
+# A preset can also be the path to a user-defined TOML file. Parameters that only apply to some
+# decoders go in a [decoder_specific.<decoder name>] table of the preset (e.g. [decoder_specific.TransE.model.loss]).
+presets = []
+
+# Automatically apply the base preset of the selected decoder (e.g. "TransE" for the TransE decoder),
+# for the parameters that are not set by the user.
+auto_preset = true
+
 
 [preprocessing]
 
@@ -62,12 +76,38 @@ edge_embedding_dimensions = -1
 # - Node2Vec: use the Node2Vec random walk algorithm to initialize embeddings.
 name = "Random"
 
-# Random distribution to use when generating the initial embeddings
+# Random distribution of the node embeddings (and of the edge embeddings and decoder parameters, unless
+# they have their own below). Supported distributions are:
+# - xavier_uniform: PyTorch's Xavier (Glorot) uniform distribution. Parameter: gain (default 1).
+# - xavier_normal: PyTorch's Xavier (Glorot) normal distribution. Parameter: gain (default 1).
+# - truncated_xavier_normal: Keras' GlorotNormal, a normal distribution truncated at two standard deviations
+#   (AmpliGraph's 1.x API). Parameter: gain (default 1).
+# - uniform: U(low / s, high / s). Parameters: low (default -1), high (default 1) and scale (default "none"),
+#   s being 1 ("none"), the number of dimensions ("dim") or its square root ("sqrt_dim").
+# - normal: N(mean, (std / s)²). Parameters: mean (default 0), std (default 1) and scale (see above).
+# - unit_modulus_phases: complex numbers of modulus 1, [cos(phases) | sin(phases)] with phases drawn uniformly
+#   in [low, high] (default [0, 2 pi]). For the edges of RotatE, to start from pure rotations.
 random_distribution = "xavier_uniform"
+
+# Random distribution of the edge embeddings. Empty to use random_distribution and its parameters.
+edge_random_distribution = ""
+
+# Random distribution of the parameters created by the decoders: TransH normal vectors, TransR projection
+# matrices, TransD projection vectors and RESCAL edge matrices. Empty to use random_distribution and its parameters.
+decoder_random_distribution = ""
 
 # The following parameters are only used with Node2Vec
 walk_length = 10
 context_size = 8
+
+# Parameters of random_distribution, e.g. low = -6.0, high = 6.0, scale = "sqrt_dim" for uniform
+[model.initializer.distribution_parameters]
+
+# Parameters of edge_random_distribution
+[model.initializer.edge_distribution_parameters]
+
+# Parameters of decoder_random_distribution
+[model.initializer.decoder_distribution_parameters]
 
 [model.encoder]
 # The encoder aggregates the information from the initial embedding vectors
@@ -77,6 +117,7 @@ context_size = 8
 # Supported options are:
 # - GCN: Graph Convolutional Network proposed by Kipf & Welling 2017
 # - GAT: Graph Attention Network improvment proposed by Brody et al. 2021
+# - RGCN: Relational Graph Convolutional Network proposed by Schlichtkrull et al. 2018
 name = "None" #Lookup table
 gnn_layer_number = 1
 
@@ -90,6 +131,44 @@ gnn_aggregation_mode = "mean"
 # of the encoder.
 # Supports any PyToch activation function
 gnn_activation_function = "ReLU"
+
+# How the encoder's subgraph is sampled around the batch's nodes.
+# - k_hop: exact gnn_layer_number-hop neighborhood (default). On dense graphs this can
+#   cover (nearly) the whole knowledge graph, so the encoder cost is independent of
+#   the batch size.
+# - neighbor: bounded per-hop fanout sampling (the sampling engine behind PyTorch
+#   Geometric's NeighborLoader). The subgraph size then stays proportional to the
+#   batch size even on dense graphs. This is an approximation (neighborhoods are
+#   truncated at neighbor_fanout per hop), to be treated as an ablation.
+#   Requires the pyg-lib package (https://data.pyg.org/whl/).
+# - full: the whole training graph at every batch, without sampling.
+subgraph_sampling = "k_hop"
+
+# Maximum number of neighbors sampled per node per hop when
+# subgraph_sampling is "neighbor". Ignored otherwise.
+neighbor_fanout = 16
+
+# With subgraph_sampling = "k_hop": if the k-hop subgraph of a training batch covers at
+# least this fraction of the training graph's nodes, the whole training graph is used as
+# encoder input for every batch instead (its structure is computed once and kept on the
+# device). The batch nodes keep the same receptive field, but the subgraph is no longer
+# extracted at every batch, which dominates the training time on dense graphs.
+# Set to false to always extract the k-hop subgraph.
+# Setting subgraph_sampling = "full" always uses the whole training graph.
+full_graph_threshold = 0.8
+
+# Number of basis matrices of the RGCN encoder (basis decomposition of the relation
+# weights, Schlichtkrull et al. 2018). 0 means one full weight matrix per relation.
+# Ignored by the other encoders.
+rgcn_num_bases = 0
+
+# How the GCN and GAT encoders group the edges into convolutions:
+# - triplet_type: one convolution per (head type, edge, tail type), and one self-loop
+#   convolution per node type (default).
+# - relation: one convolution per edge name, shared by all its triplet types (e.g. both
+#   directions of a relation), and a single self-loop convolution. Fewer parameters.
+# The RGCN encoder always uses one weight per relation.
+group_by = "triplet_type"
 
 [model.decoder]
 # The decoder learns from the embedding to reconstruct the graph.
@@ -107,8 +186,14 @@ gnn_activation_function = "ReLU"
 # - ComplEx: Bilinear model proposed by Trouillon et al. 2016
 name = "TransE"
 
-# Type of dissimilarity used in the loss function. L1 or L2.
+# Type of dissimilarity used in the loss function. L1 or L2 (TransE, TransR),
+# or L1, torus_L1, torus_L2 or torus_eL2 (TorusE).
 dissimilarity = "L2"
+
+# Whether the L2 dissimilarity of TransE, TransH, TransR and TransD is squared (||h + r - t||², as in the
+# TransH, TransR and TransD papers and TorchKGE) or not (||h + r - t||, as in the TransE paper, PyKEEN and
+# DGL-KE). It changes the scale of the scores, and therefore the meaning of the margin.
+squared_l2 = true
 
 # Number of convolutional filter used by ConvKB
 filter_count = 3
@@ -125,22 +210,66 @@ sphere_alpha = 0.1
 sphere_beta = 0.0
 
 [model.regularizer]
-# Regularization function applied to the parameters selected by `params` below.
-# It is applied by the trainer at the end of every epoch and before an evaluation.
-# This is the module that gathers what the decoders used to do in their own
-# `normalize_parameters` method (e.g. L2-normalizing their node embeddings).
+# Regularization of the parameters, in two optional parts (both disabled by default):
+# - constraint: an in-place projection of the parameters (e.g. rows of unit L2 norm), after each
+#   optimizer step or at the end of each epoch. 
+# - penalty: a term added to the loss, computed on the embeddings of the positive triplets of each batch.
+# The optimizer weight_decay ([optimizer.params]) is a third, separate option: an L2 decay of every
+# parameter at every step, including the embeddings that are not in the batch.
+
+[model.regularizer.constraint]
+# Constraint function applied to the parameters selected by `params` below, in place.
 # Supported options are:
-# - None: no regularization (default).
+# - None: no constraint (default).
 # - L1: row-wise L1 normalization of each parameter.
 # - L2: row-wise L2 normalization of each parameter (what TransE, RESCAL and DistMult
 #       used to do to their node embeddings).
+# - L2_max: row-wise projection onto the L2 unit ball (rows of norm greater than 1 are scaled down to 1),
+#       the ||x|| <= 1 constraint of the TransH, TransR and TransD papers.
+# - L1_max: same with the L1 norm (PyKEEN's TransR).
+# - unit_modulus: each complex coordinate of a [real | imaginary] embedding divided by its modulus
+#       (RotatE edges as pure rotations).
 name = "None"
 
-# Which parameters to regularize:
+# Which parameters to constrain:
 # - node: only the node embeddings
 # - edge: only the edge embeddings
-# - all: both
+# - decoder: the embedding-like parameters of the decoder (TransH normal vectors, TransD projection vectors)
+# - all: the three above (decoders without embedding-like parameters only have node and edge embeddings)
+# Several targets can be combined with "+", e.g. "node+decoder" or "node+edge".
 params = "node"
+
+# When the constraint is applied:
+# - step: after each optimizer step (default), so that every gradient is computed on parameters that satisfy the
+#   constraint (projected gradient descent, as PyKEEN). It renormalizes the whole selected tables at each step.
+# - epoch: at the end of each epoch (as TorchKGE). Cheaper, but the parameters move away from the constraint
+#   during the epoch, mostly the frequently sampled nodes with an adaptive optimizer such as Adam.
+frequency = "step"
+
+[model.regularizer.penalty]
+# Penalty added to the loss: weight * (reduction over the positive triplets of the batch) of the sum, over the
+# selected embeddings of each triplet (head, tail, edge), of sum_i |x_i|^p. With an encoder, the penalized node
+# embeddings are the encoder output. Supported options are:
+# - None: no penalty (default).
+# - L2: p = 2, the squared L2 norm (the L2 regularization of the ComplEx and DistMult papers).
+# - N3: p = 3, the weighted nuclear 3-norm of Lacroix et al. 2018 (https://arxiv.org/abs/1806.07297), the
+#       standard regularization of ComplEx and DistMult. For ComplEx and RotatE, it uses the modulus of each
+#       complex coordinate.
+# - Lp: the order p given below (e.g. DGL-KE's p = 3 on real coordinates).
+name = "None"
+
+# The weight (lambda) of the penalty in the loss. A penalty with a weight of 0 has no effect.
+weight = 0.0
+
+# Which embeddings of the batch to penalize: node (heads and tails), edge, or all (both). Decoder parameters
+# cannot be penalized.
+params = "all"
+
+# Order of the Lp penalty (ignored by L2 and N3).
+p = 2.0
+
+# How the penalties of the triplets of the batch are aggregated: mean (as N3) or sum.
+reduction = "mean"
 
 [model.normalizer]
 # Normalization function applied to the embeddings selected by `params` below.
@@ -151,6 +280,9 @@ params = "node"
 # - L2: row-wise L2 normalization of each embedding (default; what RESCAL,
 #       DistMult, TransE, TransH, TransR and TransD used to do to their head
 #       and tail embeddings in their `score` method).
+# - L2_max: row-wise projection onto the L2 unit ball (norm at most 1).
+# - L1_max: row-wise projection onto the L1 unit ball (norm at most 1).
+# - unit_modulus: each complex coordinate of a [real | imaginary] embedding divided by its modulus.
 initial_normalization = "L2"
 
 training_normalization = "L2"
@@ -158,7 +290,10 @@ training_normalization = "L2"
 # Which embeddings to normalize after the initializer run:
 # - node: only the node embeddings (head and tail)
 # - edge: only the edge embeddings
-# - all: both
+# - decoder: the embedding-like parameters of the decoder (TransH normal vectors, TransD projection
+#   vectors), normalized in place, even with an encoder
+# - all: the three above (decoders without embedding-like parameters only have node and edge embeddings)
+# Several targets can be combined with "+", e.g. "node+decoder" or "node+edge".
 initial_parameters = "all"
 
 # Same as above, but during the training loop.
@@ -170,15 +305,26 @@ training_parameters = "all"
 # - Margin: a pairwise margin ranking loss which encourages the scores of positive triplets
 # to exceed the scores of negative triplets.
 # - BCE: a binary cross-entropy loss that treats link prediction as a binary classification problem.
+# - Logistic: the logistic (soft margin) loss log(1 + exp(-label * score)), with a label of +1 for positive
+# triplets and -1 for negative ones: the same objective as BCE, computed from the logits (numerically stable).
+# - Reconstruction: the squared reconstruction error of the adjacency tensor, only for the RESCAL decoder
+# (Nickel et al. 2011). Its L2 regularization is the optimizer weight_decay.
+# - SelfAdversarial: the self-adversarial negative sampling loss of RotatE (Sun et al. 2019), which weights
+# each negative triplet by how plausible the model finds it. For decoders whose score is a negated distance.
 name = "Margin"
 
 # How the loss of each elements is aggregated into a single value.
 # Options are `mean` or `sum`
 reduction = "mean"
 
-# Only for Margin Loss, the value by which the positive scores must exceed the 
-# negative scores.
+# Only for the Margin and SelfAdversarial losses. For Margin, the value by which the positive scores must
+# exceed the negative scores. For SelfAdversarial, the fixed margin gamma subtracted from the distance
+# of each triplet (e.g. 9.0 or 24.0). Can be an integer or a float.
 margin = 1
+
+# Only for the SelfAdversarial loss, the sampling temperature alpha of the negative triplets.
+# 0 gives the same weight to every negative triplet.
+adversarial_temperature = 1.0
 
 [negative_sampler]
 # Type of negative sampler to generate false triplets during the training.
@@ -220,7 +366,7 @@ learning_rate = 0.001
 # - MultiStepLR: Same as StepLR, but at specified epochs (milestones) instead of each step.
 # - ExponentialLR: Decays the learning rate by gamma every epoch
 # - CosineAnnealingLR: Reduces the learning rate using a cosine function, between a maximum and minimum LR
-# - ConsineAnnealingWarmRestarts: Same as CosineAnnealingLR, except that the learning rate returns sometimes to the maximum
+# - CosineAnnealingWarmRestarts: Same as CosineAnnealingLR, except that the learning rate returns sometimes to the maximum
 # - ReduceLROnPlateau: Reduces the learning rate when the validation metric stopped improving.
 # - LambdaLR: Sets the learning rate after each epoch according to a given function. To use this LR scheduler,
 #             see the documentation for Architect.initialize_scheduler() and give the function name as argument.
@@ -246,6 +392,11 @@ evaluation_interval = 10
 
 # Size of an evaluation and inference batch. Must be smaller than the training batch, as evaluation takes a lot more memory.
 evaluation_batch_size = 32
+
+# Run the forward passes in bfloat16 mixed precision (torch.autocast) on CUDA GPUs that
+# support it: faster and lighter GNN encoder passes. Parameters stay in float32, and
+# link prediction scores and ranks are computed in float32. Ignored on CPU.
+mixed_precision = false
 
 # Number of epochs after which a checkpoint is saved to retain the training state of a model.
 save_interval = 5

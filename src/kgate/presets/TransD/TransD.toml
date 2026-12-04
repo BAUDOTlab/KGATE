@@ -1,0 +1,52 @@
+# Configuration preset for the TransD decoder according to Ji et al. 2015: https://aclanthology.org/P15-1067/
+# The paper reports a single link prediction configuration for both WN18 and FB15k (gamma = 1, m = n = 50,
+# B = 200, L2 dissimilarity, 1000 rounds), so there is no graph-specific preset for TransD.
+# It uses ADADELTA without reporting a learning rate: PyTorch's default for Adadelta (1.0) is used.
+# The norm constraints (<= 1) on entities, relations and projected entities are approximated by L2 normalizations,
+# and the paper initializes the embeddings with TransE results.
+preset_weight = 1
+
+[model]
+node_embedding_dimensions = 50
+edge_embedding_dimensions = 50
+
+[model.decoder]
+name = "TransD"
+
+# f_r(h, t) = ||h_perp + r - t_perp||_2^2
+squared_l2 = true
+
+[model.normalizer]
+initial_normalization = "L2"
+
+training_normalization = "L2"
+
+# Nodes and edges only: the paper does not constrain the projection vectors (decoder parameters)
+initial_parameters = "node+edge"
+
+training_parameters = "node+edge"
+
+[model.loss]
+name = "Margin"
+
+margin = 1
+
+reduction = "sum"
+
+[negative_sampler]
+name = "Bernoulli"
+
+negative_triplet_count = 1
+
+[optimizer]
+name = "Adadelta"
+
+[optimizer.params]
+learning_rate = 1.0
+
+weight_decay = 0
+
+[training]
+max_epochs = 1000
+
+train_batch_size = 200

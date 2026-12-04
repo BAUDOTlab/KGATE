@@ -1,6 +1,6 @@
 [project]
 name = "KGATE"
-version = "1.0.0"
+version = "1.1.0"
 
 description = "Knowledge Graph Autoencoder Training Environment, bridging PyG encoders and TorchKGE decoders."
 authors = [

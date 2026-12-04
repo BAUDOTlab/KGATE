@@ -1,0 +1,23 @@
+# Configuration preset for the RESCAL decoder according to Nickel et al. 2011: https://icml.cc/2011/papers/438_icmlpaper.pdf
+# The paper minimizes the squared reconstruction error of the adjacency tensor, 1/2 sum_k ||X_k - A R_k A^T||_F^2,
+# with a L2 regularization lambda/2 (||A||_F^2 + sum_k ||R_k||_F^2), using alternating least squares.
+# Here it is minimized by gradient descent: the reconstruction error is estimated on the positive triplets
+# (entries equal to 1) and on uniformly sampled negative triplets (entries equal to 0), and lambda is the
+# optimizer weight decay. The paper does not report the rank nor lambda used for link prediction.
+preset_weight = 1
+
+[model.decoder]
+name = "RESCAL"
+
+[model.normalizer]
+initial_normalization = "None"
+
+training_normalization = "None"
+
+[model.loss]
+name = "Reconstruction"
+
+reduction = "sum"
+
+[negative_sampler]
+name = "Uniform"

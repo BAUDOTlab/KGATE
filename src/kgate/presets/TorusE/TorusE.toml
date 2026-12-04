@@ -1,0 +1,35 @@
+# Configuration preset for the TorusE decoder according to Ebisu and Ichise 2018: https://arxiv.org/abs/1711.05435
+# Embeddings live on a torus, so no normalization nor regularization is needed.
+preset_weight = 1
+
+[model]
+node_embedding_dimensions = 10000
+edge_embedding_dimensions = 10000
+
+[model.decoder]
+name = "TorusE"
+
+# The graph presets use the paper's best variant for each graph (torus_eL2 on FB15k, torus_L1 on WN18)
+dissimilarity = "torus_eL2"
+
+[model.normalizer]
+initial_normalization = "None"
+
+training_normalization = "None"
+
+[model.loss]
+name = "Margin"
+
+reduction = "sum"
+
+[negative_sampler]
+name = "Bernoulli"
+
+[optimizer]
+name = "SGD"
+
+[optimizer.params]
+weight_decay = 0
+
+[training]
+max_epochs = 500

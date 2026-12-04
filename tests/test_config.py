@@ -11,7 +11,8 @@ from kgate.config import Configuration
 
 class TestParsing:
     def test_defaults(self):
-        config = Configuration()
+        # Template defaults, without the base preset of the default decoder
+        config = Configuration(config_dict = {"auto_preset": False})
         assert config.seed == 42
         assert config.verbose is True
         assert config.node_embedding_dimensions == 256
@@ -62,7 +63,8 @@ class TestParsing:
             Configuration(config_path="/nonexistent/path/config.toml")
 
     def test_subconfiguration_objects(self):
-        config = Configuration()
+        # Template defaults, without the base preset of the default decoder
+        config = Configuration(config_dict = {"auto_preset": False})
         assert config.preprocessing.run is True
         assert config.preprocessing.remove_duplicate_triplets is True
         assert isinstance(config.decoder.name, str)

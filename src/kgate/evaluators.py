@@ -26,11 +26,12 @@ from torchkge.data_structures import SmallKG
 
 if TYPE_CHECKING:
     from .architect import Architect
+    from .normalizers import Normalizer
 from .decoders import BilinearDecoder, ConvolutionalDecoder, TranslationalDecoder
 from .encoders import GNN
 from .knowledgegraph import KnowledgeGraph
 from .samplers import NegativeSampler, PositionalNegativeSampler, BernoulliNegativeSampler, UniformNegativeSampler, MixedNegativeSampler
-from .utils import filter_scores
+from .utils import KnownTripletIndex
 
 import logging
 
@@ -1158,6 +1159,8 @@ class LinkPredictionEvaluator:
         self.embedding_dimensions = embedding_dimensions
         self.evaluated = False
         self.generated_embeddings = False
+        # Index of the known triplets used for filtering, built on first use (see `KnownTripletIndex`)
+        self._known_triplets: KnownTripletIndex | None = None
 
     def reset(self):
         self.evaluated = False
@@ -1167,45 +1170,49 @@ class LinkPredictionEvaluator:
                                   batch_size: int,
                                   encoder: GNN,
                                   evaluation_subset: Subset[KnowledgeGraph],
-                                  node_embedding_dimensions: int) -> None:
-        with torch.no_grad():
-            knowledge_graph = evaluation_subset.dataset
-            while not isinstance(knowledge_graph, KnowledgeGraph):
-                knowledge_graph = knowledge_graph.dataset
-            device = knowledge_graph.embeddings.edge_embeddings.device
+                                  node_embedding_dimensions: int,
+                                  *,
+                                  normalizer: "Normalizer | None" = None,
+                                  mixed_precision: bool = False) -> None:
+        """
+        Compute the encoder embeddings of every node, used to score the candidates.
 
-        self.evaluation_node_embeddings: torch.Tensor = torch.zeros((knowledge_graph.node_count,
-                                                                    node_embedding_dimensions),
-                                                                    device = device,
-                                                                    dtype = torch.float)
-    
-        all_nodes = knowledge_graph.graphindices[:2].unique()
-        try:
-            input = knowledge_graph.get_encoder_input(
-                seed_nodes=all_nodes,
-                hop_count = encoder.layer_count
-            )
-            encoder_output = encoder(input.x_dict, input.edge_index)
-            for node_type, indices in input.seed_mapping.items():
-                node_type_index = knowledge_graph.node_type_to_index[node_type]
-                node_type_mask = (knowledge_graph.node_types[all_nodes] == node_type_index)
-                self.evaluation_node_embeddings[all_nodes[node_type_mask]] = encoder_output[node_type][indices]
-            
-        except torch.OutOfMemoryError:
-            for i in range((len(all_nodes) // batch_size) + 1):
-                seed_nodes: Tensor = all_nodes[i * batch_size: (i + 1) * batch_size]
-                
-                input = knowledge_graph.get_encoder_input(
-                        seed_nodes = seed_nodes,
-                        hop_count = encoder.layer_count
-                        )
-                        
-                encoder_output: Dict[str, Tensor] = encoder(input.x_dict, input.edge_index)
-                for node_type, indices in input.seed_mapping.items():
-                    node_type_index = knowledge_graph.node_type_to_index[node_type]
-                    node_type_mask = (knowledge_graph.node_types[seed_nodes] == node_type_index)
-                    self.evaluation_node_embeddings[seed_nodes[node_type_mask]] = encoder_output[node_type][indices]
-        
+        The encoder runs once on the full graph, restricted to the training triplets
+        (see `encoder_message_mask`): the triplets being evaluated are never used
+        for message passing. The normalizer applied between the encoder and the
+        decoder during training is applied here as well.
+
+        Arguments
+        ---------
+
+        **batch_size** *(int)*
+        : Unused, kept for backward compatibility.
+
+        **encoder** *(GNN)*
+        : The encoder.
+
+        **evaluation_subset** *(Subset[KnowledgeGraph])*
+        : The evaluated subset, from which the knowledge graph is retrieved.
+
+        **node_embedding_dimensions** *(int)*
+        : Unused, kept for backward compatibility (the encoder output gives the dimensions).
+
+        **normalizer** *(Normalizer, optional, keyword-only)*
+        : The normalizer applied between the encoder and the decoder during training.
+
+        **mixed_precision** *(bool, default to False, keyword-only)*
+        : Run the encoder under bfloat16 autocast (CUDA only).
+        """
+        knowledge_graph, _ = resolve_subset(evaluation_subset)
+
+        node_embeddings = knowledge_graph.encode_all_nodes(encoder,
+                                                           mask = encoder_message_mask(knowledge_graph),
+                                                           mixed_precision = mixed_precision)
+
+        if normalizer is not None and normalizer.nodes:
+            node_embeddings = normalizer.training_normalization(node_embeddings)
+
+        self.evaluation_node_embeddings: Tensor = node_embeddings
         self.generated_embeddings = True
 
     def evaluate(self,
@@ -1216,7 +1223,9 @@ class LinkPredictionEvaluator:
                 node_embeddings: nn.ParameterList,
                 edge_embeddings: nn.Parameter,
                 sphere_embeddings: bool = False,
-                verbose: bool = True
+                verbose: bool = True,
+                normalizer: "Normalizer | None" = None,
+                mixed_precision: bool = False
                 ) -> Tuple[Predictions, Predictions] | Tuple[Tensor, Tensor]:
         """
         Run the Link Prediction evaluation.
@@ -1228,7 +1237,9 @@ class LinkPredictionEvaluator:
         : Size of the current batch.
         
         **encoder** *(GNN or None)*
-        : Encoder model to embed the nodes.
+        : Encoder model to embed the nodes. If given, the encoder runs once on the
+        : training triplets of the full graph to compute the node embeddings (the
+        : evaluated triplets are not used for message passing).
         
         **decoder** *(BilinearDecoder or ConvolutionalDecoder or TranslationalDecoder)*
         : Decoder model to evaluate.
@@ -1255,6 +1266,15 @@ class LinkPredictionEvaluator:
         **verbose** *(bool, default = True)*
         : Indicate whether a progress bar should be displayed during
         evaluation.
+
+        **normalizer** *(Normalizer, optional)*
+        : The normalizer applied between the encoder and the decoder during training.
+        : Only used with an encoder (without encoder, the embeddings are normalized in place
+        : during training).
+
+        **mixed_precision** *(bool, default to False)*
+        : Run the encoder pass under bfloat16 autocast (CUDA only). Scores and ranks are
+        : always computed in float32.
         
         Returns
         -------
@@ -1272,31 +1292,43 @@ class LinkPredictionEvaluator:
         `best_other_unfiltered` and `best_other_filtered` tensors
         (see `Predictions.score_gap`), so the score gap metric and the
         full `Predictions.to_dict` report are available out of the box.
+
+        Filtering uses an index of every known triplet built once per evaluator
+        (see `KnownTripletIndex`): for a query (head, edge, ?), only the tails of the
+        known triplets with this exact head and edge are filtered out.
         
         """
         with torch.no_grad():
             device = edge_embeddings.device
 
-            knowledge_graph = evaluated_subset.dataset
-            while not isinstance(knowledge_graph, KnowledgeGraph):
-                knowledge_graph = knowledge_graph.dataset
-                
-            self.rank_true_heads = empty(size = (len(evaluated_subset),)).long().to(device)
-            self.rank_true_tails = empty(size = (len(evaluated_subset),)).long().to(device)
-            self.filtered_rank_true_heads = empty(size = (len(evaluated_subset),)).long().to(device)
-            self.filtered_rank_true_tails = empty(size = (len(evaluated_subset),)).long().to(device)
+            knowledge_graph, subset_indices = resolve_subset(evaluated_subset)
+
+            if subset_indices is None:
+                evaluated_triplets = knowledge_graph.graphindices
+            else:
+                evaluated_triplets = knowledge_graph.graphindices[:, subset_indices.to(knowledge_graph.graphindices.device)]
+            evaluated_triplets = evaluated_triplets[:3].to(device)
+            triplet_count = evaluated_triplets.shape[1]
+
+            # Index of the known triplets, built once and reused for every batch and evaluation.
+            if self._known_triplets is None or self._known_triplets.device != torch.device(device):
+                self._known_triplets = KnownTripletIndex(self.graphindices, device = device)
+
+            self.rank_true_heads = empty(size = (triplet_count,), dtype = torch.long, device = device)
+            self.rank_true_tails = empty(size = (triplet_count,), dtype = torch.long, device = device)
+            self.filtered_rank_true_heads = empty(size = (triplet_count,), dtype = torch.long, device = device)
+            self.filtered_rank_true_tails = empty(size = (triplet_count,), dtype = torch.long, device = device)
 
             # Per-triplet scores of the true prediction and of the best
             # (incorrect) other candidate, for the `score_gap` metric of
             # `Predictions` (see `Predictions.score_gap` for the convention).
-            self.true_score_heads = empty(size = (len(evaluated_subset),), dtype = torch.float).to(device)
-            self.true_score_tails = empty(size = (len(evaluated_subset),), dtype = torch.float).to(device)
-            self.best_other_score_heads_unfiltered = empty(size = (len(evaluated_subset),), dtype = torch.float).to(device)
-            self.best_other_score_heads_filtered = empty(size = (len(evaluated_subset),), dtype = torch.float).to(device)
-            self.best_other_score_tails_unfiltered = empty(size = (len(evaluated_subset),), dtype = torch.float).to(device)
-            self.best_other_score_tails_filtered = empty(size = (len(evaluated_subset),), dtype = torch.float).to(device)
+            self.true_score_heads = empty(size = (triplet_count,), dtype = torch.float, device = device)
+            self.true_score_tails = empty(size = (triplet_count,), dtype = torch.float, device = device)
+            self.best_other_score_heads_unfiltered = empty(size = (triplet_count,), dtype = torch.float, device = device)
+            self.best_other_score_heads_filtered = empty(size = (triplet_count,), dtype = torch.float, device = device)
+            self.best_other_score_tails_unfiltered = empty(size = (triplet_count,), dtype = torch.float, device = device)
+            self.best_other_score_tails_filtered = empty(size = (triplet_count,), dtype = torch.float, device = device)
 
-            dataloader = DataLoader(evaluated_subset, batch_size = batch_size)
             if decoder is not None and hasattr(decoder,"embedding_spaces"):
                 encoder_node_embedding_dimensions: int = self.embedding_dimensions * decoder.embedding_spaces
             else:
@@ -1311,20 +1343,31 @@ class LinkPredictionEvaluator:
                 sphere_positive_tails = []
 
             # Aggregate information for all nodes
-            if encoder is not None and not self.generated_embeddings:
-                self.generate_evaluation_embeddings(batch_size, encoder, evaluated_subset, encoder_node_embedding_dimensions)
+            if encoder is not None:
+                if not self.generated_embeddings:
+                    self.generate_evaluation_embeddings(batch_size, encoder, evaluated_subset, encoder_node_embedding_dimensions,
+                                                        normalizer = normalizer, mixed_precision = mixed_precision)
+                # The normalizer is applied to the edges between the encoder and the decoder during training
+                if normalizer is not None and normalizer.edges:
+                    edge_embeddings = normalizer.training_normalization(edge_embeddings.data)
             else:
                 # Concatenate the embeddings of all node types (in node_type_to_global
                 # order) so that global node indices can be used directly.
                 self.evaluation_node_embeddings = torch.cat([embeddings.data for embeddings in node_embeddings], dim=0)
 
-            for i, batch in tqdm(enumerate(dataloader),
-                                total = len(dataloader),
-                                unit = "batch",
-                                disable = (not verbose),
-                                desc = "Link prediction evaluation"):
-                batch: Tensor = batch.T.to(device)
+            batch_count = (triplet_count + batch_size - 1) // batch_size
+
+            for i in tqdm(range(batch_count),
+                          total = batch_count,
+                          unit = "batch",
+                          disable = (not verbose),
+                          desc = "Link prediction evaluation"):
+                batch_start = i * batch_size
+                batch = evaluated_triplets[:, batch_start:batch_start + batch_size]
                 head_index, tail_index, edge_index = batch[0], batch[1], batch[2]
+                actual_batch_size = head_index.shape[0]
+                batch_end = batch_start + actual_batch_size
+                arange = torch.arange(actual_batch_size, device = device)
 
                 head_embeddings, tail_embeddings, inference_edge_embeddings, candidates = decoder.inference_prepare_candidates(head_indices = head_index, 
                                                                                                                     tail_indices = tail_index, 
@@ -1333,75 +1376,54 @@ class LinkPredictionEvaluator:
                                                                                                                     edge_embeddings = edge_embeddings,
                                                                                                                     node_inference = True)
 
+                # --- Tail prediction: (head, edge, ?) ---
                 scores = decoder.inference_score(
                     head_embeddings = head_embeddings, 
                     tail_embeddings = candidates, 
                     edge_embeddings = inference_edge_embeddings
-                    )
+                    ).float()
 
                 if sphere_embeddings:
-                    arange = torch.arange(head_index.shape[0], device = device)
                     batch_sphere_score = decoder.sphere_score(head_indices = head_index,
                                                               tail_indices = tail_index,
                                                               dissimilarity_score = -scores[arange, tail_index])
-                    sphere_positive_tails.append((arange[batch_sphere_score >= 0] + i * batch_size).cpu())
+                    sphere_positive_tails.append((arange[batch_sphere_score >= 0] + batch_start).cpu())
 
-                filtered_scores = filter_scores(
-                    scores = scores, 
-                    graphindices = self.graphindices.to(device),
-                    missing = "tail",
-                    first_index = head_index,
-                    second_index = edge_index,
-                    true_index = tail_index
-                )
-                batch_start = i * batch_size
-                actual_batch_size = head_index.shape[0]
-                batch_end = batch_start + actual_batch_size
+                self._rank_batch(scores = scores,
+                                 missing = "tail",
+                                 known_index = head_index,
+                                 edge_index = edge_index,
+                                 true_index = tail_index,
+                                 ranks = self.rank_true_tails,
+                                 filtered_ranks = self.filtered_rank_true_tails,
+                                 true_scores = self.true_score_tails,
+                                 best_other_unfiltered = self.best_other_score_tails_unfiltered,
+                                 best_other_filtered = self.best_other_score_tails_filtered,
+                                 batch_slice = slice(batch_start, batch_end))
 
-                self.rank_true_tails[batch_start: batch_end] = get_rank(scores, tail_index).detach()
-                self.filtered_rank_true_tails[batch_start: batch_end] = get_rank(filtered_scores, tail_index).detach()
-
-                # Score gap: true score minus best other (unfiltered) candidate
-                arange = torch.arange(actual_batch_size, device = device)
-                true_scores_batch = scores[arange, tail_index].detach()
-                masked_scores = scores.clone()
-                masked_scores[arange, tail_index] = - float('Inf')
-                top_other_scores = masked_scores.max(dim = 1).values.detach()
-                self.true_score_tails[batch_start: batch_end] = true_scores_batch
-                self.best_other_score_tails_unfiltered[batch_start: batch_end] = top_other_scores
-                self.best_other_score_tails_filtered[batch_start: batch_end] = filtered_scores.max(dim = 1).values.detach()
-
+                # --- Head prediction: (?, edge, tail) ---
                 scores = decoder.inference_score(
                     head_embeddings = candidates,
                     tail_embeddings = tail_embeddings,
-                    edge_embeddings = inference_edge_embeddings)
+                    edge_embeddings = inference_edge_embeddings).float()
 
                 if sphere_embeddings:
-                    arange = torch.arange(head_index.shape[0], device = device)
                     batch_sphere_score = decoder.sphere_score(head_indices = head_index,
                                                               tail_indices = tail_index,
                                                               dissimilarity_score = -scores[arange, head_index])
-                    sphere_positive_heads.append((arange[batch_sphere_score >= 0] + i * batch_size).cpu())
+                    sphere_positive_heads.append((arange[batch_sphere_score >= 0] + batch_start).cpu())
 
-                filtered_scores = filter_scores(
-                    scores = scores, 
-                    graphindices = self.graphindices.to(device),
-                    missing = "head",
-                    first_index = tail_index,
-                    second_index = edge_index,
-                    true_index = head_index
-                )
-                self.rank_true_heads[batch_start: batch_end] = get_rank(scores, head_index).detach()
-                self.filtered_rank_true_heads[batch_start: batch_end] = get_rank(filtered_scores, head_index).detach()
-
-                # Score gap: true score minus best other (unfiltered) candidate
-                true_scores_batch = scores[arange, head_index].detach()
-                masked_scores = scores.clone()
-                masked_scores[arange, head_index] = - float('Inf')
-                top_other_scores = masked_scores.max(dim = 1).values.detach()
-                self.true_score_heads[batch_start: batch_end] = true_scores_batch
-                self.best_other_score_heads_unfiltered[batch_start: batch_end] = top_other_scores
-                self.best_other_score_heads_filtered[batch_start: batch_end] = filtered_scores.max(dim = 1).values.detach()
+                self._rank_batch(scores = scores,
+                                 missing = "head",
+                                 known_index = tail_index,
+                                 edge_index = edge_index,
+                                 true_index = head_index,
+                                 ranks = self.rank_true_heads,
+                                 filtered_ranks = self.filtered_rank_true_heads,
+                                 true_scores = self.true_score_heads,
+                                 best_other_unfiltered = self.best_other_score_heads_unfiltered,
+                                 best_other_filtered = self.best_other_score_heads_filtered,
+                                 batch_slice = slice(batch_start, batch_end))
 
             self.evaluated = True
 
@@ -1430,6 +1452,109 @@ class LinkPredictionEvaluator:
 
             return head_predictions, tail_predictions
 
+    def _rank_batch(self,
+                    *,
+                    scores: Tensor,
+                    missing: str,
+                    known_index: Tensor,
+                    edge_index: Tensor,
+                    true_index: Tensor,
+                    ranks: Tensor,
+                    filtered_ranks: Tensor,
+                    true_scores: Tensor,
+                    best_other_unfiltered: Tensor,
+                    best_other_filtered: Tensor,
+                    batch_slice: slice) -> None:
+        """
+        Fill the unfiltered and filtered ranks and the score-gap statistics of one batch.
+
+        `scores` is filtered in place (the unfiltered statistics are computed first), so
+        that no copy of the [batch_size, candidate_count] score matrix is made.
+        """
+        true_index = true_index.long()
+
+        true_scores[batch_slice] = scores.gather(1, true_index.view(-1, 1)).squeeze(1)
+        ranks[batch_slice] = get_rank(scores, true_index)
+        best_other_unfiltered[batch_slice] = best_other_score(scores, true_index)
+
+        self._known_triplets.filter_(scores,
+                                     missing = missing,
+                                     first_index = known_index,
+                                     second_index = edge_index,
+                                     true_index = true_index)
+
+        filtered_ranks[batch_slice] = get_rank(scores, true_index)
+        best_other_filtered[batch_slice] = best_other_score(scores, true_index)
+
+
+
+def best_other_score(scores: Tensor, true_index: Tensor) -> Tensor:
+    """
+    Highest score among the candidates other than the true one, for each row of `scores`.
+
+    Uses the top-2 scores of each row instead of a masked copy of the score matrix.
+
+    Arguments
+    ---------
+
+    **scores** *(torch.Tensor, shape: [batch_size, candidate_count])*
+
+    **true_index** *(torch.Tensor, dtype: torch.long, shape: [batch_size])*
+
+    Returns
+    -------
+
+    **best_other** *(torch.Tensor, shape: [batch_size])*
+    : -Inf when there is no other candidate.
+    """
+    if scores.shape[1] < 2:
+        return torch.full((scores.shape[0],), - float("Inf"), dtype = scores.dtype, device = scores.device)
+
+    values, indices = scores.topk(2, dim = 1)
+    return torch.where(indices[:, 0] == true_index, values[:, 1], values[:, 0])
+
+
+def resolve_subset(subset: "Subset | KnowledgeGraph") -> Tuple[KnowledgeGraph, Tensor | None]:
+    """
+    Find the KnowledgeGraph behind a (possibly nested) `Subset`, and the indices of the
+    subset's triplets in that knowledge graph.
+
+    Returns
+    -------
+
+    **knowledge_graph** *(KnowledgeGraph)*
+
+    **indices** *(torch.Tensor or None, dtype: torch.long)*
+    : The triplet indices in `knowledge_graph.graphindices`, in the order of the subset,
+    : or None if `subset` is the knowledge graph itself.
+    """
+    if isinstance(subset, KnowledgeGraph):
+        return subset, None
+
+    indices = torch.as_tensor(subset.indices, dtype = torch.long)
+    dataset = subset.dataset
+    while not isinstance(dataset, KnowledgeGraph):
+        indices = torch.as_tensor(dataset.indices, dtype = torch.long)[indices]
+        dataset = dataset.dataset
+
+    return dataset, indices
+
+
+def encoder_message_mask(knowledge_graph: KnowledgeGraph) -> Tensor | None:
+    """
+    The triplets an encoder may use for message passing when computing the embeddings used
+    for evaluation: the training triplets, so that the evaluated (validation or test)
+    triplets are never seen by the encoder.
+
+    If the knowledge graph has no training split (all-False `train_mask`), every triplet is
+    used, with a warning.
+    """
+    train_mask = getattr(knowledge_graph, "train_mask", None)
+    if train_mask is None or train_mask.numel() != knowledge_graph.triplet_count or not bool(train_mask.any()):
+        logging.warning("The knowledge graph has no training split: the encoder will use every triplet for message passing during evaluation.")
+        return None
+    return train_mask
+
 
 
 class TripletClassificationEvaluator:
@@ -1438,7 +1563,8 @@ class TripletClassificationEvaluator:
                 *,
                 decoder: BilinearDecoder | ConvolutionalDecoder | TranslationalDecoder,
                 encoder: GNN | None = None,
-                normalizer: "nn.Module | None" = None):
+                normalizer: "nn.Module | None" = None,
+                mixed_precision: bool = False):
         """
         Evaluates performance of given embedding using triplet classification 
         method.
@@ -1502,6 +1628,8 @@ class TripletClassificationEvaluator:
         self.encoder = encoder
         self.decoder = decoder
         self.normalizer = normalizer
+        # Run the encoder pass under bfloat16 autocast (CUDA only)
+        self.mixed_precision = mixed_precision
 
         # Determine device from embeddings if available
         if knowledge_graph.embeddings is not None:
@@ -1543,23 +1671,12 @@ class TripletClassificationEvaluator:
         kg = self.knowledge_graph
         with torch.no_grad():
             if self.encoder is not None:
-                # Run the encoder on the full graph (like LinkPredictionEvaluator)
-                all_nodes = kg.graphindices[:2].unique()
-                input = kg.get_encoder_input(
-                    seed_nodes=all_nodes,
-                    hop_count=self.encoder.layer_count
-                )
-                encoder_output = self.encoder(input.x_dict, input.edge_index)
-                node_embedding_dim = encoder_output[list(encoder_output.keys())[0]].shape[1]
-                node_embeddings = torch.zeros(
-                    (kg.node_count, node_embedding_dim),
-                    device=self.device,
-                    dtype=torch.float
-                )
-                for node_type, indices in input.seed_mapping.items():
-                    node_type_index = kg.node_type_to_index[node_type]
-                    node_type_mask = (kg.node_types[all_nodes] == node_type_index)
-                    node_embeddings[all_nodes[node_type_mask]] = encoder_output[node_type][indices]
+                # Run the encoder once on the full graph, restricted to the training
+                # triplets (like LinkPredictionEvaluator), so that the evaluated
+                # triplets are not used for message passing.
+                node_embeddings = kg.encode_all_nodes(self.encoder,
+                                                      mask = encoder_message_mask(kg),
+                                                      mixed_precision = self.mixed_precision)
             else:
                 # Concatenate the embeddings of all node types
                 node_embeddings = torch.cat(

@@ -234,3 +234,100 @@ class TestNodeInference:
         assert predictions.shape == (5, 2)
         assert scores.shape == (5, 2)
         assert torch.isfinite(scores).all()
+
+
+class TestInferenceConsistency:
+    """Regression tests: the inference must agree with the decoder and the knowledge graph."""
+
+    def test_encoder_embeds_every_candidate(self, kg):
+        # Every node is a candidate, so every node must get its encoder embedding
+        # (not only the nodes of the queries).
+        torch.manual_seed(0)
+        from kgate.inference import generate_inference_embeddings
+
+        encoder = _make_encoder()
+        node_embeddings = nn.ParameterList([nn.Parameter(torch.randn(8, 4))])
+        edge_embeddings = nn.Parameter(torch.randn(2, 4))
+        kg.embeddings = node_embeddings, edge_embeddings
+        nodes, _ = generate_inference_embeddings(kg, encoder, node_embeddings, edge_embeddings, torch.device("cpu"))
+        assert nodes.shape[0] == kg.node_count
+        assert (nodes.abs().sum(dim=1) > 0).all()
+        assert torch.allclose(nodes, kg.encode_all_nodes(encoder, mask=None))
+
+    @pytest.mark.parametrize("missing", ["head", "tail"])
+    def test_node_scores_match_decoder_and_filter_known(self, kg, missing):
+        torch.manual_seed(0)
+        node_embeddings = nn.ParameterList([nn.Parameter(torch.randn(8, 4))])
+        edge_embeddings = nn.Parameter(torch.randn(2, 4))
+        decoder = TransE()
+        known_nodes, edges = torch.tensor([0, 3]), torch.tensor([0, 1])
+        predictions, scores = NodeInference(kg).evaluate(
+            known_nodes, edges, top_k=8, missing_triplet_part=missing, batch_size=1,
+            encoder=None, decoder=decoder, node_embeddings=node_embeddings,
+            edge_embeddings=edge_embeddings, verbose=False,
+        )
+        nodes, edge_table = node_embeddings[0].data, edge_embeddings.data
+        graph = kg.graphindices
+        for row, (known, edge) in enumerate(zip(known_nodes.tolist(), edges.tolist())):
+            if missing == "tail":
+                expected = decoder.inference_score(head_embeddings=nodes[[known]], tail_embeddings=nodes.unsqueeze(0),
+                                                   edge_embeddings=edge_table[[edge]])[0]
+                true = graph[1, (graph[0] == known) & (graph[2] == edge)]
+            else:
+                expected = decoder.inference_score(head_embeddings=nodes.unsqueeze(0), tail_embeddings=nodes[[known]],
+                                                   edge_embeddings=edge_table[[edge]])[0]
+                true = graph[0, (graph[1] == known) & (graph[2] == edge)]
+            expected[true] = -float("inf")
+            got = torch.full((8,), float("nan"))
+            got[predictions[row]] = scores[row]
+            assert torch.allclose(got, expected, equal_nan=False)
+
+    def test_edge_inference_filters_known_edges(self, kg):
+        torch.manual_seed(0)
+        node_embeddings = nn.ParameterList([nn.Parameter(torch.randn(8, 4))])
+        edge_embeddings = nn.Parameter(torch.randn(2, 4))
+        # (n0, n1) is linked by E1 only: E1 must be filtered out and E2 kept.
+        head, tail = kg.node_to_index["n0"], kg.node_to_index["n1"]
+        predictions, scores = EdgeInference(kg).evaluate(
+            torch.tensor([head]), torch.tensor([tail]), top_k=2, batch_size=1,
+            encoder=None, decoder=TransE(), node_embeddings=node_embeddings,
+            edge_embeddings=edge_embeddings, verbose=False,
+        )
+        assert predictions[0, 0].item() == kg.edge_to_index["E2"]
+        assert torch.isinf(scores[0, 1]) and predictions[0, 1].item() == kg.edge_to_index["E1"]
+
+    @pytest.mark.parametrize("missing", ["head", "tail"])
+    def test_projection_decoder(self, kg, missing):
+        # TransR indexes per-edge projections with the head, tail and edge indices of the batch.
+        from kgate.decoders import TransR
+
+        torch.manual_seed(0)
+        node_embeddings = nn.ParameterList([nn.Parameter(torch.randn(8, 4))])
+        edge_embeddings = nn.Parameter(torch.randn(2, 4))
+        decoder = TransR(8, 2, 4, 4, torch.device("cpu"))
+        predictions, scores = NodeInference(kg).evaluate(
+            torch.tensor([0, 1]), torch.tensor([0, 1]), top_k=3, missing_triplet_part=missing, batch_size=2,
+            encoder=None, decoder=decoder, node_embeddings=node_embeddings,
+            edge_embeddings=edge_embeddings, verbose=False,
+        )
+        assert predictions.shape == (2, 3)
+        assert torch.isfinite(scores).all()
+        predictions, _ = EdgeInference(kg).evaluate(
+            torch.tensor([0, 1]), torch.tensor([2, 3]), top_k=2, batch_size=2,
+            encoder=None, decoder=decoder, node_embeddings=node_embeddings,
+            edge_embeddings=edge_embeddings, verbose=False,
+        )
+        assert predictions.shape == (2, 2)
+
+    def test_restores_training_mode(self, kg):
+        encoder = _make_encoder()
+        node_embeddings = nn.ParameterList([nn.Parameter(torch.randn(8, 4))])
+        edge_embeddings = nn.Parameter(torch.randn(2, 4))
+        kg.embeddings = node_embeddings, edge_embeddings
+        encoder.train()
+        EdgeInference(kg).evaluate(
+            torch.tensor([0]), torch.tensor([1]), top_k=1, batch_size=1,
+            encoder=encoder, decoder=TransE(), node_embeddings=node_embeddings,
+            edge_embeddings=edge_embeddings, verbose=False,
+        )
+        assert encoder.training

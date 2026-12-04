@@ -10,12 +10,15 @@ Modifications and additional functionalities added by Benjamin Loire <benjamin.l
 The modifications are licensed under the BSD license according to the source license.
 
 """
+from typing import Literal
+
 import torch
 from torch import matmul, Tensor, nn, tensor_split
 from torch.nn.functional import normalize
 from torch.nn import Module
 
 from ..initializers import Initializer
+from .scoring_utils import candidate_dot, shared_candidates
 
 
 class BilinearDecoder(Module):
@@ -289,10 +292,27 @@ class RESCAL(BilinearDecoder):
                 node_count: int,
                 edge_count: int,
                 embedding_dimensions: int,
-                device: torch.device):
-        """
+                device: torch.device,
+                initializer: Initializer | None = None):
+        r"""
         Implementation of RESCAL model detailed in the paper referenced below. In the original paper, optimization
         is done using Alternating Least Squares (ALS). Here we use iterative gradient descent optimization.
+
+        RESCAL factorizes the adjacency tensor X of the knowledge graph, where ``X[i, j, k] = 1`` if the triplet
+        (node i, edge k, node j) exists and 0 otherwise (closed-world assumption). Each slice X_k is approximated by
+        ``A R_k A^T``, with A the node embeddings (one row per node) and R_k a full matrix per edge type, so that the
+        score of a triplet is ``a_i^T R_k a_j``. The paper minimizes the regularized squared reconstruction error:
+
+        .. math::
+            f(A, R) = \frac{1}{2} \sum_k \| X_k - A R_k A^T \|_F^2
+                    + \frac{\lambda}{2} \left( \|A\|_F^2 + \sum_k \|R_k\|_F^2 \right)
+
+        The reconstruction term is implemented by `reconstruction_loss` (selected with the `Reconstruction`
+        loss): it is a sampled version of the Frobenius norm, where the positive triplets are the non-zero
+        entries of X and the negative triplets are a sample of its zero entries (the full tensor has
+        ``node_count^2 * edge_count`` entries). The regularization term is the optimizer weight decay
+        (`[optimizer.params] weight_decay` = λ), whose gradient ``λ θ`` is exactly the gradient of
+        ``λ/2 ||θ||^2`` for the node embeddings and edge matrices.
 
         This class inherits from the BilinearDecoder interface, whose interface methods it implements.
 
@@ -347,8 +367,11 @@ class RESCAL(BilinearDecoder):
         self.edge_count = edge_count
         self.embedding_dimensions = embedding_dimensions
 
-        initializer = Initializer()
-        self.edge_embeddings_matrix = initializer.initialize_embedding(self.edge_count, self.embedding_dimensions * self.embedding_dimensions, device=device)
+        initializer = initializer or Initializer()
+        self.edge_embeddings_matrix = initializer.initialize_embedding(self.edge_count,
+                                                                       self.embedding_dimensions * self.embedding_dimensions,
+                                                                       device = device,
+                                                                       target = "decoder")
 
 
     def score(  self,
@@ -395,10 +418,57 @@ class RESCAL(BilinearDecoder):
         (see `Architect.scoring_function`).
         
         """
-        edge_embeddings = self.edge_embeddings_matrix.data[edge_indices].view(-1, self.embedding_dimensions, self.embedding_dimensions)
+        # The edge matrices must not be detached (`.data`), otherwise they are never trained
+        edge_embeddings = self.edge_embeddings_matrix[edge_indices].view(-1, self.embedding_dimensions, self.embedding_dimensions)
         head_edge_embeddings = matmul(head_embeddings.view(-1, 1, self.embedding_dimensions), edge_embeddings)
         
         return (head_edge_embeddings.view(-1, self.embedding_dimensions) * tail_embeddings).sum(dim = 1)
+
+
+    def reconstruction_loss(self,
+                            positive_scores: Tensor,
+                            negative_scores: Tensor,
+                            reduction: Literal["sum", "mean"] = "sum"
+                            ) -> Tensor:
+        """
+        Squared reconstruction error of the RESCAL paper, ``1/2 sum_k ||X_k - A R_k A^T||_F^2``,
+        estimated on a batch.
+
+        The positive triplets are entries of the adjacency tensor equal to 1, and the negative
+        triplets are (sampled) entries equal to 0, so that the error of each triplet is
+        ``(score - 1)^2`` for positives and ``score^2`` for negatives.
+
+        Selected in the configuration with `[model.loss] name = "Reconstruction"`. The L2
+        regularization of the paper is given by the optimizer weight decay (see the class documentation).
+
+        Arguments
+        ---------
+
+        **positive_scores** *(torch.Tensor, dtype: torch.float, shape: [batch_size * negative_triplet_count])*
+        : Scores of the positive triplets, repeated by the Architect to match the negative scores.
+
+        **negative_scores** *(torch.Tensor, dtype: torch.float, shape: [batch_size * negative_triplet_count])*
+        : Scores of the negative triplets.
+
+        **reduction** *(Literal["sum", "mean"], default to "sum")*
+        : `sum` gives the paper's loss on the batch, `mean` divides it by the number of scored entries.
+
+        Returns
+        -------
+
+        **loss** *(torch.Tensor, dtype: torch.float, shape: [])*
+        : The reconstruction error of the batch.
+
+        """
+        squared_errors = torch.cat(((positive_scores - 1) ** 2, negative_scores ** 2))
+
+        match reduction:
+            case "sum":
+                return 0.5 * squared_errors.sum()
+            case "mean":
+                return 0.5 * squared_errors.mean()
+            case _:
+                raise ValueError(f"The reduction must be either \"sum\" or \"mean\", but got \"{reduction}\"")
     
     
     def normalize_parameters(self,
@@ -583,17 +653,18 @@ class RESCAL(BilinearDecoder):
             assert (len(tail_embeddings.shape) == 2) and (len(edge_embeddings.shape) == 3), \
                 "When inferring heads, the tensors `tail_embeddings` must have 2 dimensions and `edge_embeddings` must have 3 dimensions."
 
-            tail_edge_embeddings = matmul(edge_embeddings, tail_embeddings.view(batch_size, self.embedding_dimensions, 1)).view(batch_size, 1, self.embedding_dimensions)
-            
-            return (head_embeddings * tail_edge_embeddings).sum(dim = 2)
+            tail_edge_embeddings = matmul(edge_embeddings, tail_embeddings.view(batch_size, self.embedding_dimensions, 1)).view(batch_size, self.embedding_dimensions)
+
+            # Matrix product against the candidates (see `scoring_utils.candidate_dot`)
+            return candidate_dot(tail_edge_embeddings, head_embeddings)
         
         elif len(tail_embeddings.shape) == 3:
             assert (len(head_embeddings.shape) == 2) and (len(edge_embeddings.shape) == 3), \
                 "When inferring tails, the tensors `head_embeddings` must have 2 dimensions and `edge_embeddings` must have 3 dimensions."
             
-            head_edge_embeddings = matmul(head_embeddings.view(batch_size, 1, self.embedding_dimensions), edge_embeddings)
-            
-            return (head_edge_embeddings * tail_embeddings).sum(dim = 2)
+            head_edge_embeddings = matmul(head_embeddings.view(batch_size, 1, self.embedding_dimensions), edge_embeddings).view(batch_size, self.embedding_dimensions)
+
+            return candidate_dot(head_edge_embeddings, tail_embeddings)
         
         elif len(edge_embeddings.shape) == 4:
             assert (len(head_embeddings.shape) == 2) and (len(tail_embeddings.shape) == 2), \
@@ -840,7 +911,7 @@ class DistMult(BilinearDecoder):
         
         **edge_embeddings** *(torch.Tensor, dtype: torch.float, shape: [batch_size, embedding_dimensions], keyword-only)*
         : Embeddings of the edges in the knowledge graph.
-
+        
         Raises
         ------
         
@@ -870,32 +941,41 @@ class DistMult(BilinearDecoder):
         """
         batch_size = head_embeddings.shape[0]
 
+        # Determine inference target and candidate count
         if len(head_embeddings.shape) == 3:
-            assert (len(tail_embeddings.shape) == 2) and (len(edge_embeddings.shape) == 2), \
-                "When inferring heads, the tensors `tail_embeddings` and `edge_embeddings` must have 2 dimensions."
-
-            tail_edge_embeddings = (edge_embeddings * tail_embeddings).view(batch_size, 1, self.embedding_dimensions)
-            
-            return (head_embeddings * tail_edge_embeddings).sum(dim = 2)
-        
+            inference_target = "heads"
+            candidate_count = head_embeddings.shape[1]
         elif len(tail_embeddings.shape) == 3:
-            assert (len(head_embeddings.shape) == 2) and (len(edge_embeddings.shape) == 2), \
-                "When inferring tails, the tensors `head_embeddings` and `edge_embeddings` must have 2 dimensions."
-            
-            head_edge_embeddings = (head_embeddings * edge_embeddings).view(batch_size, 1, self.embedding_dimensions)
-            
-            return (head_edge_embeddings * tail_embeddings).sum(dim = 2)
-        
+            inference_target = "tails"
+            candidate_count = tail_embeddings.shape[1]
         elif len(edge_embeddings.shape) == 3:
-            assert (len(head_embeddings.shape) == 2) and (len(tail_embeddings.shape) == 2), \
-                "When inferring edges, the tensors `head_embeddings` and `tail_embeddings` must have 2 dimensions."
-
-            head_edge_embeddings = (head_embeddings.view(batch_size, 1, self.embedding_dimensions) * edge_embeddings)
-            
-            return (head_edge_embeddings * tail_embeddings.view(batch_size, 1, self.embedding_dimensions)).sum(dim = 2)
-        
+            inference_target = "edges"
+            candidate_count = edge_embeddings.shape[1]
         else:
             raise ValueError("None of the embeddings have a shape adapted to be inferred. Shapes must be of 3 for `head_embeddings`, `tail_embeddings` and `edge_embeddings`.")
+
+        # DistMult is a dot product between the candidate and the element-wise product
+        # of the two known parts of the triplet: score it with a matrix product (see
+        # `scoring_utils.candidate_dot`) instead of materializing the
+        # [batch_size, candidate_count, embedding_dimensions] product.
+        if inference_target == "heads":
+            assert (len(tail_embeddings.shape) == 2) and (len(edge_embeddings.shape) == 2), \
+                "When inferring heads, the tensors `tail_embeddings` and `edge_embeddings` must have 2 dimensions."
+            query = edge_embeddings * tail_embeddings
+            candidates = head_embeddings
+        elif inference_target == "tails":
+            assert (len(head_embeddings.shape) == 2) and (len(edge_embeddings.shape) == 2), \
+                "When inferring tails, the tensors `head_embeddings` and `edge_embeddings` must have 2 dimensions."
+            query = head_embeddings * edge_embeddings
+            candidates = tail_embeddings
+        else:  # edges
+            assert (len(head_embeddings.shape) == 2) and (len(tail_embeddings.shape) == 2), \
+                "When inferring edges, the tensors `head_embeddings` and `tail_embeddings` must have 2 dimensions."
+            query = head_embeddings * tail_embeddings
+            candidates = edge_embeddings
+
+        # Matrix product: only the [batch_size, candidate_count] output is allocated.
+        return candidate_dot(query, candidates)
 
 
 
@@ -1136,38 +1216,30 @@ class ComplEx(BilinearDecoder):
         else:
             raise ValueError("Mismatch in the shapes of the embeddings. To properly infer tails, heads or edges, the corresponding tensor must be of length 3 and the other two of length 2.")
 
+        # The score is linear in the real and imaginary parts of the candidates: score
+        # each part with a matrix product (see `scoring_utils.candidate_dot`) instead of
+        # materializing the [batch_size, candidate_count, embedding_dimensions] products.
         if inference_target == "heads":
-            score = (real_head_embeddings * 
-                        (real_edge_embeddings * real_tail_embeddings 
-                         + imaginary_edge_embeddings * imaginary_tail_embeddings
-                        ).view(batch_size, 1, self.embedding_dimensions)
-                    + imaginary_head_embeddings * 
-                        (real_edge_embeddings * imaginary_tail_embeddings
-                        - imaginary_edge_embeddings * real_tail_embeddings
-                        ).view(batch_size, 1, self.embedding_dimensions)
-                    ).sum(dim = 2)
+            score = candidate_dot(real_edge_embeddings * real_tail_embeddings
+                                  + imaginary_edge_embeddings * imaginary_tail_embeddings,
+                                  real_head_embeddings) \
+                  + candidate_dot(real_edge_embeddings * imaginary_tail_embeddings
+                                  - imaginary_edge_embeddings * real_tail_embeddings,
+                                  imaginary_head_embeddings)
             return score
-        
         elif inference_target == "tails":
-            score = ((real_head_embeddings * real_edge_embeddings
-                        - imaginary_head_embeddings * imaginary_edge_embeddings
-                        ).view(batch_size, 1, self.embedding_dimensions)
-                    * real_tail_embeddings
-                    + (real_head_embeddings * imaginary_edge_embeddings
-                        + imaginary_head_embeddings * real_edge_embeddings
-                        ).view(batch_size, 1, self.embedding_dimensions)
-                    * imaginary_tail_embeddings
-                    ).sum(dim = 2)
+            score = candidate_dot(real_head_embeddings * real_edge_embeddings
+                                  - imaginary_head_embeddings * imaginary_edge_embeddings,
+                                  real_tail_embeddings) \
+                  + candidate_dot(real_head_embeddings * imaginary_edge_embeddings
+                                  + imaginary_head_embeddings * real_edge_embeddings,
+                                  imaginary_tail_embeddings)
             return score
-        
         elif inference_target == "edges":
-            score = ((real_head_embeddings * real_tail_embeddings
-                        + imaginary_head_embeddings * imaginary_tail_embeddings
-                        ).view(batch_size, 1, self.embedding_dimensions)
-                    * real_edge_embeddings
-                    + (real_head_embeddings * imaginary_tail_embeddings
-                        - imaginary_head_embeddings * real_tail_embeddings
-                        ).view(batch_size, 1, self.embedding_dimensions)
-                    * imaginary_edge_embeddings
-                    ).sum(dim = 2)
+            score = candidate_dot(real_head_embeddings * real_tail_embeddings
+                                  + imaginary_head_embeddings * imaginary_tail_embeddings,
+                                  real_edge_embeddings) \
+                  + candidate_dot(real_head_embeddings * imaginary_tail_embeddings
+                                  - imaginary_head_embeddings * real_tail_embeddings,
+                                  imaginary_edge_embeddings)
             return score

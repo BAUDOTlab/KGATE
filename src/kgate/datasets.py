@@ -153,9 +153,9 @@ def load_PrimeKG(data_directory: os.PathLike = None) -> KnowledgeGraph:
     : The PrimeKG knowledge graph, with its metadata and the `node_name` column
     set as identity.
     """
-    primekg_url = "https://dataverse.harvard.edu/api/access/datafile/6180620"
-    metadata_url = "https://dataverse.harvard.edu/api/access/datafile/6180617"
-
+    primekg_url = "https://dataverse.harvard.edu/api/access/datafile/:persistentId?persistentId=doi:10.7910/DVN/IXA7BM"
+    metadata_url = "https://dataverse.harvard.edu/api/access/datafile/:persistentId?persistentId=doi:10.7910/DVN/IXA7BM"
+    
     logging.info("Loading PrimeKG dataset into memory...")
     output_directory: Path = data_directory or get_data_root_directory().joinpath("PrimeKG")
 

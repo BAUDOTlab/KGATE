@@ -65,6 +65,81 @@ class NegativeSampler:
 
 
 
+def build_triplet_type_lookup(knowledge_graph: KnowledgeGraph) -> Tensor:
+    """
+    Precompute the index of every (head type, edge, tail type) triplet type
+    as a dense lookup table, shared by the negative samplers of typed KGs.
+
+    For typed knowledge graphs (more than one node type), corrupting the head
+    or tail of a triplet can produce a triplet type that does not exist in
+    the original knowledge graph. This function pre-assigns the
+    index of every possible combination instead, ahead of time.
+
+    The returned table has shape
+    ``[node_type_count, edge_count, node_type_count]`` and
+    ``lookup[head_type, edge, tail_type]`` is the index (row 3 of
+    ``graphindices``) of the ``(head type, edge, tail type)`` triplet type.
+
+    - Combinations already present in ``knowledge_graph.triplet_types`` keep
+      their existing index.
+    - The remaining combinations are assigned the next free indices, in the
+      deterministic order of (head type, edge, tail type) index, and
+      registered ahead of time in both ``knowledge_graph.triplet_types`` and
+      ``knowledge_graph.triplet_type_to_index``.
+
+
+    Arguments
+    ---------
+
+    **knowledge_graph** *(KnowledgeGraph)*
+    : The knowledge graph on which the sampling will be done.
+
+    Returns
+    -------
+
+    **lookup** *(torch.Tensor, dtype: torch.long, shape: [node_type_count, edge_count, node_type_count])* 
+    : lookup[head_type, edge, tail_type] is the triplet type index.
+
+    """
+    type_count = len(knowledge_graph.node_type_to_index)
+    edge_count = len(knowledge_graph.edge_to_index)
+
+    lookup = torch.full((type_count, edge_count, type_count), -1, dtype=torch.long)
+
+    # Existing triplet types keep their index. Combinations referencing names
+    # that are not addressable (e.g. "self" self-loops) are skipped: they are
+    # never produced by corrupting an existing triplet's head or tail.
+    for triplet_index, (head_type, edge_type, tail_type) in enumerate(knowledge_graph.triplet_types):
+        head_type_index = knowledge_graph.node_type_to_index.get(head_type)
+        edge_index = knowledge_graph.edge_to_index.get(edge_type)
+        tail_type_index = knowledge_graph.node_type_to_index.get(tail_type)
+        if head_type_index is None or edge_index is None or tail_type_index is None:
+            continue
+
+        lookup[head_type_index, edge_index, tail_type_index] = triplet_index
+
+    # Missing combinations get the next free indices, in deterministic order.
+    index_to_node_type = {value: key for key, value in knowledge_graph.node_type_to_index.items()}
+    index_to_edge_type = {value: key for key, value in knowledge_graph.edge_to_index.items()}
+    next_index = len(knowledge_graph.triplet_types)
+    for head_type_index in range(type_count):
+        for edge_index in range(edge_count):
+            for tail_type_index in range(type_count):
+                if lookup[head_type_index, edge_index, tail_type_index] == -1:
+                    lookup[head_type_index, edge_index, tail_type_index] = next_index
+                    knowledge_graph.triplet_types.append(
+                        (index_to_node_type[head_type_index],
+                         index_to_edge_type[edge_index],
+                         index_to_node_type[tail_type_index]))
+                    knowledge_graph.triplet_type_to_index[
+                        (head_type_index, edge_index, tail_type_index)
+                    ] = next_index
+                    next_index += 1
+
+    return lookup
+
+
+
 class UniformNegativeSampler(NegativeSampler):
     def __init__(self,
                 knowledge_graph: KnowledgeGraph,
@@ -74,9 +149,6 @@ class UniformNegativeSampler(NegativeSampler):
 
         For each positive sample, corrupts the head or the tail of the triplet (the corrupted element
         is chosen by a Bernoulli draw with probability 1/2) by replacing it with a random node.
-
-        In typed knowledge graphs, the (head type, edge, tail type) combination of each corrupted triplet
-        is registered in `triplet_type_to_index` if it does not exist yet.
 
         Arguments
         ---------
@@ -110,8 +182,12 @@ class UniformNegativeSampler(NegativeSampler):
         self.edge_types: Dict[int, str] = {value: key for key, value in self.knowledge_graph.edge_to_index.items()}
     
         self.negative_triplet_count = negative_triplet_count
-    
-    
+
+        # Precomputed triplet-type lookup table for the typed corruption
+        # assignment (see build_triplet_type_lookup): it makes corrupt_batch
+        # fully vectorized and free of runtime knowledge graph mutations.
+        self._triple_type_lookup: Tensor = build_triplet_type_lookup(knowledge_graph)
+
     def corrupt_batch(  self,
                         batch: torch.Tensor,
                         negative_triplet_count: Optional[int] = None
@@ -166,60 +242,18 @@ class UniformNegativeSampler(NegativeSampler):
                                 batch[3].repeat(negative_triplet_count)],
                                 dim = 0).long().to(device)
         
-        corrupted_triplets = []
-        node_types = self.knowledge_graph.node_types
-        triplet_types = self.knowledge_graph.triplet_types
-        for i in range(batch_size):
-            heads = negative_triplet_heads[i * negative_triplet_count: (i+1) * negative_triplet_count]
-            tails = negative_triplet_tails[i * negative_triplet_count: (i+1) * negative_triplet_count]
-            edges = negative_triplet_edges[i * negative_triplet_count: (i+1) * negative_triplet_count]
+        node_types = self.knowledge_graph.node_types.to(device).clamp(min = 0)
+        triplet_indices = self._triple_type_lookup.to(device)[
+            node_types[negative_triplet_heads],
+            negative_triplet_edges,
+            node_types[negative_triplet_tails]
+        ]
 
-            head_types = node_types[heads]
-            tail_types = node_types[tails]
-
-            corrupted_triplet_type = torch.stack(
-                [head_types, edges, tail_types],
-                dim = 1
-            )
-
-            triplet_indices = torch.empty(
-                corrupted_triplet_type.shape[0],
-                dtype=torch.long,
-                device=corrupted_triplet_type.device
-            )
-
-            for i, triplet in enumerate(corrupted_triplet_type.tolist()):
-                triplet = tuple(triplet)
-
-                if triplet not in self.knowledge_graph.triplet_type_to_index:
-                    self.knowledge_graph.triplet_type_to_index[triplet] = len(self.knowledge_graph.triplet_type_to_index)
-
-                triplet_indices[i] = self.knowledge_graph.triplet_type_to_index[triplet]
-            
-            # corrupted_triplet = (
-            #             self.index_to_node_type[node_types[head].item()],
-            #             edges,
-            #             self.index_to_node_type[node_types[tail].item()]
-            #         )
-            # if not corrupted_triplet in triplet_types:
-            #     triplet_types.append(corrupted_triplet)
-            #     triplet = len(triplet_types)
-            # else:
-            #     triplet = triplet_types.index(corrupted_triplet)
-                
-            corrupted_triplets.append(torch.stack([
-                heads,
-                tails,
-                edges,
-                triplet_indices
-            ], dim = 0))
-
-        # Concatenate along the sample axis -> [4, negative_triplet_count * batch_size],
-        # the same 2-D layout as the single-node-type branch (a per-sample
-        # `torch.stack(..., dim=1)` would produce a 3-D tensor here, and
-        # `torch.tensor([t1, t2, t3, t4])` on multi-element 1-D tensors is
-        # rejected by recent PyTorch versions)
-        return torch.cat(corrupted_triplets, dim = 1).long().to(device)
+        return torch.stack([negative_triplet_heads,
+                            negative_triplet_tails,
+                            negative_triplet_edges,
+                            triplet_indices],
+                           dim = 0).long().to(device)
 
 
 
@@ -272,6 +306,10 @@ class BernoulliNegativeSampler(NegativeSampler):
         self.edge_types: Dict[int, str] = {value: key for key,value in self.knowledge_graph.edge_to_index.items()}
     
         self.negative_triplet_count = negative_triplet_count
+
+        # Precomputed triplet-type lookup table shared with the other samplers
+        self._triple_type_lookup: Tensor = build_triplet_type_lookup(knowledge_graph)
+
         self.bernoulli_probabilities = self.evaluate_bernoulli_probabilities()
 
 
@@ -362,33 +400,25 @@ class BernoulliNegativeSampler(NegativeSampler):
                                 dim = 0
                                 ).long().to(device)
         
-        corrupted_triplets = []
-        node_types = self.knowledge_graph.node_types
-        triplet_types = self.knowledge_graph.triplet_types
-        
-        for i in range(batch_size):
-            head = negative_triplet_heads[i]
-            tail = negative_triplet_tails[i]
-            edge = negative_triplet_edges[i].item()
-            corrupted_triplet = (
-                                self.index_to_node_type[node_types[head].item()],
-                                self.edge_types[edge],
-                                self.index_to_node_type[node_types[tail].item()]
-                                )
-            if not corrupted_triplet in triplet_types:
-                triplet_types.append(corrupted_triplet)
-                triplet = len(triplet_types)
-            else:
-                triplet = triplet_types.index(corrupted_triplet)
-                
-            corrupted_triplets.append(tensor([
-                head,
-                tail,
-                edge,
-                triplet
-            ]))
+        # Vectorized assignment of the corrupted triplets' type (same shared
+        # lookup table as the other samplers, see build_triplet_type_lookup).
+        # The returned batch has the full size batch_size *
+        # negative_triplet_count, matching the single-node-type branch and the
+        # documented output shape (the former per-sample loop silently kept
+        # only the first block of samples when negative_triplet_count > 1).
+        negative_triplet_edges = negative_triplet_edges.repeat(negative_triplet_count)
+        node_types = self.knowledge_graph.node_types.to(device).clamp(min = 0)
+        triplet_indices = self._triple_type_lookup.to(device)[
+            node_types[negative_triplet_heads],
+            negative_triplet_edges,
+            node_types[negative_triplet_tails]
+        ]
 
-        return torch.stack(corrupted_triplets, dim = 1).long().to(device)
+        return torch.stack([negative_triplet_heads,
+                            negative_triplet_tails,
+                            negative_triplet_edges,
+                            triplet_indices],
+                           dim = 0).long().to(device)
 
 
 
@@ -473,11 +503,8 @@ class PositionalNegativeSampler(BernoulliNegativeSampler):
         self.tail_candidates, self.tail_offsets = self._build_candidate_table(self.possible_tails, self.possible_tail_count)
 
         # Pre-computed lookup table of the triplet type index (row 3 of the
-        # graphindices) of corrupted triplets, for typed knowledge graphs:
-        # _tt_lookup[head_type, edge, tail_type]. Pre-assigning the indices
-        # here means corrupt_batch never mutates the knowledge graph at
-        # runtime.
-        self._tt_lookup: Tensor = self._build_triplet_type_lookup()
+        # graphindices) of corrupted triplets, for typed knowledge graphs.
+        self._triple_type_lookup: Tensor = build_triplet_type_lookup(self.knowledge_graph)
 
 
     @staticmethod
@@ -505,58 +532,6 @@ class PositionalNegativeSampler(BernoulliNegativeSampler):
 
         return candidates.long(), offsets
 
-
-    def _build_triplet_type_lookup(self) -> Tensor:
-        """
-        For typed knowledge graphs (more than one node type), the corrupted
-        head or tail can produce a triplet type that does not exist in the
-        original knowledge graph. The original implementation appended such
-        types to ``knowledge_graph.triplet_types`` during training, in batch
-        order, with a Python lookup per sample.
-
-        This pre-computes the index of every possible
-        (head_type, edge, tail_type) combination instead: existing types keep
-        their current index, and the other combinations get the next free
-        indices (they are appended to ``knowledge_graph.triplet_types`` here,
-        as the original implementation did, just ahead of time).
-
-        For single-type knowledge graphs this is a [1, edge_count, 1] table.
-
-        Returns
-        -------
-
-        **lookup** *(torch.Tensor, dtype: torch.long, shape: [node_type_count, edge_count, node_type_count])*
-        : lookup[head_type, edge, tail_type] is the triplet type index.
-
-        """
-        kg = self.knowledge_graph
-        type_count = len(kg.node_type_to_index)
-        edge_count = len(kg.edge_to_index)
-
-        lookup = torch.full((type_count, edge_count, type_count), -1, dtype = torch.long)
-
-        for triplet_index, (head_type, edge_type, tail_type) in enumerate(kg.triplet_types):
-            lookup[
-                kg.node_type_to_index[head_type],
-                kg.edge_to_index[edge_type],
-                kg.node_type_to_index[tail_type],
-            ] = triplet_index
-
-        # New combinations get the next free indices
-        next_index = len(kg.triplet_types)
-
-        for head_type in range(type_count):
-            for edge_index in range(edge_count):
-                for tail_type in range(type_count):
-                    if lookup[head_type, edge_index, tail_type] == -1:
-                        lookup[head_type, edge_index, tail_type] = next_index
-                        kg.triplet_types.append(
-                            (self.index_to_node_type[head_type],
-                             self.edge_types[edge_index],
-                             self.index_to_node_type[tail_type]))
-                        next_index += 1
-
-        return lookup
 
 
     def find_possibilities(self) -> Tuple[
@@ -685,7 +660,7 @@ class PositionalNegativeSampler(BernoulliNegativeSampler):
                                             device)
         negative_triplets_batch[0][head_mask] = new_heads
         if node_types is not None:
-            negative_triplets_batch[3][head_mask] = self._tt_lookup.to(device)[
+            negative_triplets_batch[3][head_mask] = self._triple_type_lookup.to(device)[
                 node_types[new_heads],
                 head_edges,
                 node_types[batch[1][head_mask]]]
@@ -700,7 +675,7 @@ class PositionalNegativeSampler(BernoulliNegativeSampler):
                                             device)
         negative_triplets_batch[1][tail_mask] = new_tails
         if node_types is not None:
-            negative_triplets_batch[3][tail_mask] = self._tt_lookup.to(device)[
+            negative_triplets_batch[3][tail_mask] = self._triple_type_lookup.to(device)[
                 node_types[batch[0][tail_mask]],
                 tail_edges,
                 node_types[new_tails]]
@@ -831,7 +806,7 @@ class MixedNegativeSampler(NegativeSampler):
         
     def corrupt_batch(  self,
                         batch: Tensor,
-                        negative_triplet_count: int = 1):
+                        negative_triplet_count: int | None = None):
         """
         For each true triplet, produce `negative_triplet_count` corrupted ones from the 
         Uniform sampler, the Bernoulli sampler and the Positional sampler. If `heads` and `tails` are 
@@ -844,8 +819,9 @@ class MixedNegativeSampler(NegativeSampler):
         : Tensor containing the integer key of heads, tails, edges and triplets of the edges in the current batch.
         : Here, batch_size is batch.shape[1].
         
-        **negative_triplet_count** *(int, optional, default to 1)*
-        : Number of negative samples to create from each triplet.
+        **negative_triplet_count** *(int, optional)*
+        : Number of negative samples to create from each triplet with the Uniform and Bernoulli samplers.
+        : Defaults to the sampler's `negative_triplet_count`.
 
         Returns
         -------

@@ -1,0 +1,106 @@
+# Configuration preset to be compatible with PyTorch Geometric 2.8 (torch_geometric.nn.kge): https://github.com/pyg-team/pytorch_geometric
+# Compatibility modes have the highest weight to be applied last.
+#
+# PyG implements the TransE, DistMult, ComplEx and RotatE decoders. This preset sets what their classes
+# hardcode and their constructor defaults. The training script is written by the user; the official example
+# (examples/kge_fb15k_237.py) uses 50 dimensions (complex dimensions for ComplEx and RotatE, which KGATE
+# counts the same way), a batch size of 1000 and 500 epochs, with:
+#   TransE: Adam, learning_rate = 0.01
+#   DistMult: Adam, learning_rate = 0.0001, weight_decay = 1e-6
+#   ComplEx: Adagrad, learning_rate = 0.001, weight_decay = 1e-6
+#   RotatE: Adam, learning_rate = 0.001, margin = 9.0
+#
+# Behaviours of PyG that KGATE cannot reproduce:
+# - RotatE uses the L2 norm over all the real and imaginary components as its distance.
+# - The negative sampler corrupts the heads of the first half of the batch and the tails of the second half.
+# - The evaluation ranks the tails only, without filtering, and its mean rank starts at 0.
+preset_weight = 10
+
+[model.decoder]
+# TransE's p_norm distance is not squared
+squared_l2 = false
+
+[model.initializer]
+# xavier_uniform_ for DistMult, ComplEx and the RotatE nodes (see below for TransE and the RotatE edges)
+random_distribution = "xavier_uniform"
+
+[model.normalizer]
+initial_normalization = "None"
+
+training_normalization = "None"
+
+[model.regularizer.constraint]
+name = "None"
+
+[model.regularizer.penalty]
+# PyG adds no penalty to the loss (the example script uses the optimizer weight_decay)
+name = "None"
+
+[negative_sampler]
+# KGEModel.random_sample: one negative triplet per positive triplet, nodes drawn uniformly, unfiltered
+name = "Uniform"
+
+negative_triplet_count = 1
+
+[learning_rate_scheduler]
+name = ""
+
+[decoder_specific.TransE.model.decoder]
+# Constructor default p_norm = 1.0
+dissimilarity = "L1"
+
+[decoder_specific.TransE.model.initializer]
+# Nodes and edges initialized uniformly in [-6 / sqrt(dim), 6 / sqrt(dim)]
+random_distribution = "uniform"
+
+[decoder_specific.TransE.model.initializer.distribution_parameters]
+low = -6.0
+high = 6.0
+scale = "sqrt_dim"
+
+[decoder_specific.TransE.model.normalizer]
+# Edge embeddings normalized once at initialization with p_norm, heads and tails normalized with p_norm in
+# the forward pass (which is what the training normalizer does when an encoder is used; without an encoder,
+# it renormalizes the node embeddings in place at the start of each epoch).
+initial_normalization = "L1"
+initial_parameters = "edge"
+training_normalization = "L1"
+training_parameters = "node"
+
+[decoder_specific.TransE.model.loss]
+# F.margin_ranking_loss with the constructor default margin and the default reduction
+name = "Margin"
+margin = 1.0
+reduction = "mean"
+
+[decoder_specific.DistMult.model.loss]
+name = "Margin"
+margin = 1.0
+reduction = "mean"
+
+[decoder_specific.ComplEx.model.loss]
+# F.binary_cross_entropy_with_logits on the positive and negative scores together: the logistic loss. KGATE's
+# averages each set separately and adds them, which is twice PyG's value with one negative triplet per
+# positive triplet.
+name = "Logistic"
+reduction = "mean"
+
+[decoder_specific.RotatE.model.initializer]
+# Edge phases drawn uniformly in [0, 2 pi]
+edge_random_distribution = "unit_modulus_phases"
+
+[decoder_specific.RotatE.model.regularizer.constraint]
+# PyG stores the edges as phases, so they are pure rotations at every step: KGATE stores them as [cos | sin],
+# renormalized to a unit modulus after each optimizer step
+name = "unit_modulus"
+params = "edge"
+frequency = "step"
+
+[decoder_specific.RotatE.model.loss]
+# The score is margin - distance, and the loss a binary cross-entropy on the positive and negative scores
+# together. With one negative triplet per positive triplet, this is exactly the self-adversarial loss with
+# a temperature of 0 (uniform weights).
+name = "SelfAdversarial"
+margin = 1.0
+adversarial_temperature = 0.0
+reduction = "mean"

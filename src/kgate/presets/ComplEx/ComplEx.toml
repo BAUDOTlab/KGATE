@@ -1,0 +1,31 @@
+# Configuration preset for the ComplEx decoder according to Trouillon et al. 2016: https://arxiv.org/abs/1606.06357
+# Logistic loss with a L2 regularization of the parameters (approximated by the optimizer weight decay),
+# without normalization.
+preset_weight = 1
+
+[model.decoder]
+name = "ComplEx"
+
+[model.normalizer]
+initial_normalization = "None"
+
+training_normalization = "None"
+
+[model.loss]
+name = "BCE"
+
+reduction = "sum"
+
+[negative_sampler]
+name = "Uniform"
+
+[optimizer]
+name = "Adagrad"
+
+[optimizer.params]
+learning_rate = 0.5
+
+[training]
+max_epochs = 1000
+
+evaluation_interval = 50

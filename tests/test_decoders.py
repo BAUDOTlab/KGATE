@@ -351,3 +351,59 @@ class TestConvolutionalDecoders:
         assert torch.isfinite(scores).all()
         # The output is a softmax probability, hence in [0, 1]
         assert (scores >= 0).all() and (scores <= 1).all()
+
+
+class TestTransHProjections:
+    """TransH link prediction (cached projections) must agree with `score`."""
+
+    def make(self):
+        torch.manual_seed(0)
+        decoder = TransH(embedding_dimensions=3, node_count=5, edge_count=2, device=torch.device("cpu"))
+        decoder.normal_vector.data *= 3  # not unit norm: `score` normalizes it
+        return decoder, torch.randn(5, 3), torch.randn(2, 3)
+
+    def test_projections_match_score_projection(self):
+        decoder, nodes, edges = self.make()
+        decoder.evaluate_projections(nodes)
+        assert decoder.evaluated_projections
+        for edge in range(2):
+            normal = nn.functional.normalize(decoder.normal_vector[edge:edge + 1], dim=1)
+            expected = TransH.project(nodes, normal.expand(5, -1))
+            assert torch.allclose(decoder.projected_nodes[edge], expected, atol=1e-6)
+
+    @pytest.mark.parametrize("target", ["head", "tail", "edge"])
+    def test_inference_scores_match_score(self, target):
+        decoder, nodes, edges = self.make()
+        heads, tails, rels = torch.tensor([0, 3]), torch.tensor([1, 4]), torch.tensor([1, 0])
+        h, t, r, candidates = decoder.inference_prepare_candidates(
+            node_embeddings=nodes, edge_embeddings=nn.Parameter(edges), head_indices=heads,
+            tail_indices=tails, edge_indices=rels, node_inference=(target != "edge"))
+        if target == "head":
+            scores = decoder.inference_score(head_embeddings=candidates, tail_embeddings=t, edge_embeddings=r)
+        elif target == "tail":
+            scores = decoder.inference_score(head_embeddings=h, tail_embeddings=candidates, edge_embeddings=r)
+        else:
+            scores = decoder.inference_score(head_embeddings=h, tail_embeddings=t, edge_embeddings=candidates)
+
+        candidate_count = 2 if target == "edge" else 5
+        assert scores.shape == (2, candidate_count)
+        for row in range(2):
+            for c in range(candidate_count):
+                hi, ti, ri = heads[row].item(), tails[row].item(), rels[row].item()
+                if target == "head":
+                    hi = c
+                elif target == "tail":
+                    ti = c
+                else:
+                    ri = c
+                expected = decoder.score(head_embeddings=nodes[[hi]], tail_embeddings=nodes[[ti]],
+                                         edge_embeddings=edges[[ri]], edge_indices=torch.tensor([ri]))
+                assert torch.allclose(scores[row, c], expected[0], atol=1e-5)
+
+    def test_normalize_parameters_keeps_parameter(self):
+        decoder, nodes, edges = self.make()
+        normal_vector = decoder.normal_vector
+        decoder.normalize_parameters(nn.ParameterList([nn.Parameter(nodes)]), nn.Parameter(edges))
+        assert decoder.normal_vector is normal_vector
+        assert isinstance(decoder.normal_vector, nn.Parameter)
+        assert torch.allclose(decoder.normal_vector.norm(dim=1), torch.ones(2))

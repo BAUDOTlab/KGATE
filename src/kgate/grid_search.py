@@ -112,7 +112,7 @@ def _collect_search_space(config: Dict[str, Any],
         seen = {}
 
     for key, value in config.items():
-        if key == "evaluation":
+        if key in ("evaluation", "presets"):
             continue  # never sampled (see suggest_value)
 
         if isinstance(value, dict):
@@ -302,7 +302,7 @@ def suggest_value(  trial: optuna.trial.Trial,
     how it is written in the configuration.
 
     Rules applied:
-    - the `"evaluation"` key is never sampled (returned as is);
+    - the `"evaluation"` and `"presets"` keys are never sampled (returned as is);
     - a `dict` is recursed into, key by key;
     - an empty list is returned as is;
     - a well-formed list of the form `[low, high]`, `[low, high, step]`
@@ -340,7 +340,7 @@ def suggest_value(  trial: optuna.trial.Trial,
       parameters, the original value otherwise).
     
     """
-    if value_name == "evaluation":
+    if value_name in ("evaluation", "presets"):
         return value
 
     if isinstance(value, dict):

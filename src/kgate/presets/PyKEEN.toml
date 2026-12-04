@@ -1,0 +1,244 @@
+# Configuration preset to be compatible with the defaults of PyKEEN 1.11.1 (pykeen.pipeline.pipeline): https://github.com/pykeen/pykeen
+# Compatibility modes have the highest weight to be applied last.
+#
+# This preset sets what PyKEEN hardcodes and the defaults of its pipeline and models (losses, initializers,
+# constraints, negative sampling, optimizer). The run-level defaults are left to the other presets and to the user:
+#   learning_rate = 0.001, train_batch_size = 256, max_epochs = 5, and the embedding dimensions of each model
+#   (TransE, TransH, TransD, DistMult, RESCAL: 50; TransR: 50 for nodes and 30 for edges; TorusE: 256;
+#   RotatE and ComplEx: 200 complex dimensions, which KGATE counts the same way; ConvKB, ConvE: 200).
+#
+# Behaviours of PyKEEN that KGATE cannot reproduce:
+# - PyKEEN's regularizers (penalties): TransH (norm limit and orthogonality, weight 0.05), and LpRegularizer
+#   for RESCAL (weight 10), DistMult (relations only, weight 0.1), ComplEx (weight 0.01) and ConvKB (linear
+#   layer only, weight 0.0005). LpRegularizer is the mean over the embeddings looked up in the batch (negative
+#   triplets included) of the Lp norm itself, not its p-th power, divided by the expected norm of a random
+#   vector: it has no equivalent among KGATE's penalties, which sum |x_i|^p over the positive triplets.
+# - For complex embeddings (ComplEx, RotatE), PyKEEN's dimension-dependent bounds use the number of complex
+#   dimensions; KGATE's "dim" and "sqrt_dim" scales use the number of real columns (twice as many).
+# - The negative sampler corrupts the heads of the first half of the repeated batch and the tails of the
+#   second half, and never draws the original node.
+# - The rank-based evaluation reports the "realistic" rank (mean of the optimistic and pessimistic ranks).
+preset_weight = 10
+
+[model.decoder]
+# Distances are not squared by default (power_norm = False), except for TransD (see below)
+squared_l2 = false
+
+[model.normalizer]
+# Decoder-specific (see below)
+initial_normalization = "None"
+
+training_normalization = "None"
+
+[model.regularizer.constraint]
+# Decoder-specific constraints (see below), applied after each optimizer step as PyKEEN's constrainers.
+name = "None"
+
+frequency = "step"
+
+[model.regularizer.penalty]
+# PyKEEN's regularizers have no KGATE equivalent, see above
+name = "None"
+
+[model.loss]
+# Default loss of PyKEEN models (pykeen.models.base.Model.loss_default): MarginRankingLoss(margin=1.0, reduction="mean")
+name = "Margin"
+
+margin = 1.0
+
+reduction = "mean"
+
+[negative_sampler]
+# BasicNegativeSampler: corrupts heads or tails uniformly, one negative triplet per positive triplet, unfiltered
+name = "Uniform"
+
+negative_triplet_count = 1
+
+[optimizer]
+# The optimizer resolver defaults to Adam (the pipeline docstring wrongly says Adagrad)
+name = "Adam"
+
+[optimizer.params]
+weight_decay = 0
+
+[learning_rate_scheduler]
+# No learning rate scheduler by default (the pipeline docstring wrongly says ExponentialLR)
+name = ""
+
+# Decoder-specific defaults (pykeen.models.unimodal). The constraints (entity_constrainer, relation_constrainer)
+# are applied once after initialization and after each optimizer step.
+#
+# The initializers are set for each decoder. pykeen.nn.init.xavier_uniform_, the default entity initializer of
+# most models, is U(-sqrt(6 / dim), sqrt(6 / dim)): KGATE's uniform distribution with low = -sqrt(6),
+# high = sqrt(6) and scale = "sqrt_dim". It differs from torch's xavier_uniform_, whose bound also depends on
+# the number of embeddings.
+
+[decoder_specific.TransE.model.decoder]
+dissimilarity = "L1"
+
+[decoder_specific.TransE.model.initializer]
+# pykeen.nn.init.xavier_uniform_ (the edges are then normalized)
+random_distribution = "uniform"
+
+[decoder_specific.TransE.model.initializer.distribution_parameters]
+low = -2.449489742783178
+high = 2.449489742783178
+scale = "sqrt_dim"
+
+[decoder_specific.TransE.model.normalizer]
+# Relations normalized once at initialization (xavier_uniform_norm_), nodes constrained to a unit L2 norm
+initial_normalization = "L2"
+initial_parameters = "all"
+
+[decoder_specific.TransE.model.regularizer.constraint]
+name = "L2"
+params = "node"
+
+[decoder_specific.TransH.model.initializer]
+# torch's xavier_normal_ for the nodes, edges and hyperplane normal vectors
+random_distribution = "xavier_normal"
+
+[decoder_specific.TransH.model.normalizer]
+# Normal vectors (decoder parameters) constrained to a unit L2 norm; nodes and edges are not constrained
+initial_normalization = "L2"
+initial_parameters = "decoder"
+
+[decoder_specific.TransH.model.regularizer.constraint]
+name = "L2"
+params = "decoder"
+
+[decoder_specific.TransR.model.decoder]
+dissimilarity = "L1"
+
+[decoder_specific.TransR.model.initializer]
+# pykeen.nn.init.xavier_uniform_ for the nodes and edges, torch's xavier_uniform_ for the projection
+# matrices (decoder parameters)
+decoder_random_distribution = "xavier_uniform"
+random_distribution = "uniform"
+
+[decoder_specific.TransR.model.initializer.distribution_parameters]
+low = -2.449489742783178
+high = 2.449489742783178
+scale = "sqrt_dim"
+
+[decoder_specific.TransR.model.normalizer]
+# Nodes and edges clamped to an L1 norm of at most 1 (clamp_norm with p = scoring_fct_norm = 1), projected heads
+# and tails clamped the same way in the interaction function (KGATE's TransR applies the training normalization
+# to the projected embeddings). The relations are also L2-normalized by their initializer.
+initial_normalization = "L1_max"
+initial_parameters = "all"
+training_normalization = "L1_max"
+training_parameters = "node"
+
+[decoder_specific.TransR.model.regularizer.constraint]
+name = "L1_max"
+params = "all"
+
+[decoder_specific.TransD.model.decoder]
+# The TransD interaction uses the squared L2 distance (power_norm = True)
+squared_l2 = true
+
+[decoder_specific.TransD.model.initializer]
+# pykeen.nn.init.xavier_uniform_ for the nodes and edges, pykeen.nn.init.xavier_normal_, N(0, 2 / dim),
+# for the projection vectors (decoder parameters)
+decoder_random_distribution = "normal"
+random_distribution = "uniform"
+
+[decoder_specific.TransD.model.initializer.distribution_parameters]
+low = -2.449489742783178
+high = 2.449489742783178
+scale = "sqrt_dim"
+
+[decoder_specific.TransD.model.initializer.decoder_distribution_parameters]
+std = 1.4142135623730951
+scale = "sqrt_dim"
+
+[decoder_specific.TransD.model.normalizer]
+# Node and edge embeddings (not the projection vectors) clamped to an L2 norm of at most 1
+initial_normalization = "L2_max"
+initial_parameters = "node+edge"
+
+[decoder_specific.TransD.model.regularizer.constraint]
+name = "L2_max"
+params = "node+edge"
+
+[decoder_specific.TorusE.model.decoder]
+# L2 norm of the torus distance min(frac, 1 - frac)
+dissimilarity = "torus_L2"
+
+[decoder_specific.TorusE.model.initializer]
+# No initializer given: torch's normal_, N(0, 1)
+random_distribution = "normal"
+
+[decoder_specific.RotatE.model.initializer]
+# pykeen.nn.init.xavier_uniform_ for the nodes, unit-modulus phases (init_phases) for the edges
+edge_random_distribution = "unit_modulus_phases"
+random_distribution = "uniform"
+
+[decoder_specific.RotatE.model.initializer.distribution_parameters]
+low = -2.449489742783178
+high = 2.449489742783178
+scale = "sqrt_dim"
+
+[decoder_specific.RotatE.model.regularizer.constraint]
+# Each complex coordinate of the edges constrained to a modulus of 1 (complex_normalize)
+name = "unit_modulus"
+params = "edge"
+
+[decoder_specific.RESCAL.model.initializer]
+# torch's uniform_, U(0, 1), for the nodes and the edge matrices (decoder parameters)
+random_distribution = "uniform"
+
+[decoder_specific.RESCAL.model.initializer.distribution_parameters]
+low = 0.0
+high = 1.0
+scale = "none"
+
+[decoder_specific.DistMult.model.initializer]
+# pykeen.nn.init.xavier_uniform_ (the edges are then normalized)
+random_distribution = "uniform"
+
+[decoder_specific.DistMult.model.initializer.distribution_parameters]
+low = -2.449489742783178
+high = 2.449489742783178
+scale = "sqrt_dim"
+
+[decoder_specific.DistMult.model.normalizer]
+# Relations normalized once at initialization (xavier_normal_norm_), nodes constrained to a unit L2 norm
+initial_normalization = "L2"
+initial_parameters = "all"
+
+[decoder_specific.DistMult.model.regularizer.constraint]
+name = "L2"
+params = "node"
+
+[decoder_specific.ComplEx.model.initializer]
+# torch's normal_, N(0, 1)
+random_distribution = "normal"
+
+[decoder_specific.ComplEx.model.loss]
+# SoftplusLoss: softplus(-y * score), averaged over the positive and negative triplets together. This is the
+# logistic loss; KGATE's averages each set separately and adds them (twice the value with one negative
+# triplet per positive triplet).
+name = "Logistic"
+
+[decoder_specific.ConvKB.model.initializer]
+# torch's uniform_, U(0, 1)
+random_distribution = "uniform"
+
+[decoder_specific.ConvKB.model.initializer.distribution_parameters]
+low = 0.0
+high = 1.0
+scale = "none"
+
+[decoder_specific.ConvE.model.initializer]
+# pykeen.nn.init.xavier_normal_, N(0, 2 / dim)
+random_distribution = "normal"
+
+[decoder_specific.ConvE.model.initializer.distribution_parameters]
+std = 1.4142135623730951
+scale = "sqrt_dim"
+
+[decoder_specific.ConvE.model.loss]
+# BCEAfterSigmoidLoss, with the default stochastic local closed world assumption (sLCWA) training loop
+name = "BCE"

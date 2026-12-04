@@ -1,0 +1,37 @@
+# Configuration preset for the ConvE decoder according to Dettmers et al. 2018: https://arxiv.org/abs/1707.01476
+# The 1-N scoring, label smoothing (0.1) and dropouts of the paper are not available in KGATE.
+# The 32 3x3 filters come from the authors' code (https://github.com/TimDettmers/ConvE).
+preset_weight = 1
+
+[model]
+node_embedding_dimensions = 200
+edge_embedding_dimensions = 200
+
+[model.decoder]
+name = "ConvE"
+
+filter_count = 32
+
+[model.normalizer]
+initial_normalization = "None"
+
+training_normalization = "None"
+
+[model.loss]
+name = "BCE"
+
+reduction = "mean"
+
+[negative_sampler]
+name = "Uniform"
+
+[optimizer]
+name = "Adam"
+
+[optimizer.params]
+learning_rate = 0.001
+
+weight_decay = 0
+
+[training]
+train_batch_size = 128

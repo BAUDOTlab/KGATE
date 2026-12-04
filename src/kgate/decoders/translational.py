@@ -11,7 +11,7 @@ The modifications are licensed under the BSD license according to the source lic
 
 """
 
-from typing import Tuple, Literal
+from typing import Callable, Tuple, Literal
 from math import pi
 
 from tqdm import tqdm
@@ -29,7 +29,31 @@ from torchkge.utils.dissimilarities import  l1_dissimilarity, \
                                             el2_torus_dissimilarity
 
 from ..initializers import Initializer
+from .scoring_utils import candidate_dot, candidate_distance, shared_candidates
 
+
+
+def l2_distance(a: Tensor, b: Tensor) -> Tensor:
+    """
+    Non-squared L2 dissimilarity ||a - b||_2, the counterpart of torchkge's `l2_dissimilarity`
+    (squared L2 norm ||a - b||_2^2).
+    """
+    assert len(a.shape) == len(b.shape)
+    return (a - b).norm(p = 2, dim = -1)
+
+
+def l2_dissimilarity_function(squared: bool) -> Callable[[Tensor, Tensor], Tensor]:
+    """
+    The L2 dissimilarity, squared (as in the TransH, TransR and TransD papers and TorchKGE) or not
+    (as in the TransE paper, PyKEEN and DGL-KE).
+    """
+    return l2_dissimilarity if squared else l2_distance
+
+
+# Maximum number of elements of the temporary [batch_size, chunk, dimensions] tensors
+# created when scoring candidates in `TranslationalDecoder.inference_score`
+# (2**25 float32 elements = 128 MiB per temporary tensor).
+INFERENCE_CHUNK_ELEMENTS = 2 ** 25
 
 
 class TranslationalDecoder(Module):
@@ -263,6 +287,10 @@ class TranslationalDecoder(Module):
         
         The arguments should match the ones of the output of `inference_prepare_candidates`.
 
+        When the candidates are not scored with `torch.cdist` (see `inference_norm_p`), the
+        candidate axis is processed in chunks so that the temporary
+        [batch_size, chunk, dimensions] tensors stay within `INFERENCE_CHUNK_ELEMENTS` elements.
+
         Refer to the specific decoder for details on this function's implementation.
         
         While all arguments are given when called from the Architect class, most 
@@ -317,45 +345,102 @@ class TranslationalDecoder(Module):
             tail_embeddings_shape == 3 and \
             edge_embeddings_shape == 2:
                 inference_target = "tails"
-        elif head_embeddings_shape == 2 and \
-            tail_embeddings_shape == 2 and \
+        elif head_embeddings_shape == tail_embeddings_shape and \
+            head_embeddings_shape in (2, 3) and \
             edge_embeddings_shape == 3:
+                # Projection decoders (TransH, TransR, TransD) give the heads and tails
+                # projected for every candidate edge: [batch_size, edge_count, dimensions].
                 inference_target = "edges"
         else:
-            raise ValueError("Mismatch in the shapes of the embeddings. To properly infer tails, heads or edges, the corresponding tensor must be of length 3 and the other two of length 2.")
+            raise ValueError("Mismatch in the shapes of the embeddings. To properly infer heads, tails or edges, the corresponding tensor must be of length 3 and the other two of length 2.")
 
+        # Identify which tensor holds the candidates (3-D: [B, N, D]) and the
+        # number of candidates along axis 1.
         if inference_target == "heads":
-            # Inferring heads
-            edges_extended = edge_embeddings.view(batch_size, 1, edge_embeddings.size(1))
-            tails_extended = tail_embeddings.view(batch_size, 1, edge_embeddings.size(1))
-                
-            batch_score = - self.dissimilarity(head_embeddings + edges_extended, tails_extended) 
-            return batch_score
-        
+            candidate_count = head_embeddings.shape[1]
         elif inference_target == "tails":
-            # Inferring tails
-            translated_heads = (head_embeddings + edge_embeddings).view(batch_size, 1, edge_embeddings.size(1))
-            
-            batch_score = - self.dissimilarity(translated_heads, tail_embeddings)
-            return batch_score
-        
-        elif inference_target == "edges":
-            if hasattr(self, "evaluated_projections"):
-                head_embeddings = head_embeddings.view(batch_size, -1, edge_embeddings.size(1))
-                tail_embeddings = tail_embeddings.view(batch_size, -1, edge_embeddings.size(1))
-            
+            candidate_count = tail_embeddings.shape[1]
+        else:
+            candidate_count = edge_embeddings.shape[1]
+
+        # Decoders whose dissimilarity is a plain p-norm of (head + edge - tail) can
+        # declare it with `inference_norm_p` (and `inference_norm_squared`). When the
+        # candidates are shared between the queries of the batch, the distances are then
+        # computed with `torch.cdist` (see `scoring_utils.candidate_distance`), without
+        # materializing the [batch_size, candidate_count, dimensions] difference tensor.
+        norm_p = getattr(self, "inference_norm_p", None)
+        if norm_p is not None and not hasattr(self, "evaluated_projections"):
+            if inference_target == "heads":
+                # ||candidate + edge - tail|| = ||candidate - (tail - edge)||
+                query, candidates = tail_embeddings - edge_embeddings, head_embeddings
+            elif inference_target == "tails":
+                # ||head + edge - candidate||
+                query, candidates = head_embeddings + edge_embeddings, tail_embeddings
             else:
-                head_embeddings = head_embeddings.view(batch_size, -1, head_embeddings.size(1))
-                tail_embeddings = tail_embeddings.view(batch_size, -1, tail_embeddings.size(1))
+                # ||head + candidate - tail|| = ||candidate - (tail - head)||
+                query, candidates = tail_embeddings - head_embeddings, edge_embeddings
 
-            batch_score = - self.dissimilarity(head_embeddings + edge_embeddings, tail_embeddings)
-            return batch_score
+            if shared_candidates(candidates) is not None:
+                distances = candidate_distance(query, candidates, p = norm_p)
+                if getattr(self, "inference_norm_squared", False):
+                    distances = distances ** 2
+                return - distances
 
+        # Number of candidates scored at once, so that the temporary
+        # [batch_size, chunk, dimensions] tensors stay within a fixed memory budget.
+        candidate_tensor = {"heads": head_embeddings, "tails": tail_embeddings, "edges": edge_embeddings}[inference_target]
+        inner_batch_size = max(1, INFERENCE_CHUNK_ELEMENTS // max(1, batch_size * candidate_tensor.shape[-1]))
+
+        # Fast path: candidates fit in one chunk.
+        if candidate_count <= inner_batch_size:
+            if inference_target == "heads":
+                edges_extended = edge_embeddings.view(batch_size, 1, edge_embeddings.size(1))
+                tails_extended = tail_embeddings.view(batch_size, 1, tail_embeddings.size(1))
+                return - self.dissimilarity(head_embeddings + edges_extended, tails_extended)
+            elif inference_target == "tails":
+                translated_heads = (head_embeddings + edge_embeddings).view(batch_size, 1, edge_embeddings.size(1))
+                return - self.dissimilarity(translated_heads, tail_embeddings)
+            else:  # edges
+                if hasattr(self, "evaluated_projections"):
+                    h = head_embeddings.view(batch_size, -1, edge_embeddings.size(2))
+                    t = tail_embeddings.view(batch_size, -1, edge_embeddings.size(2))
+                else:
+                    h = head_embeddings.view(batch_size, -1, head_embeddings.size(1))
+                    t = tail_embeddings.view(batch_size, -1, tail_embeddings.size(1))
+                return - self.dissimilarity(h + edge_embeddings, t)
+
+        # Chunked path: score candidates in slices along axis 1 to bound peak
+        # memory.
+        score_chunks = []
+        for start in range(0, candidate_count, inner_batch_size):
+            end = min(start + inner_batch_size, candidate_count)
+            if inference_target == "heads":
+                h = head_embeddings[:, start:end, :]
+                edges_extended = edge_embeddings.view(batch_size, 1, edge_embeddings.size(1))
+                tails_extended = tail_embeddings.view(batch_size, 1, tail_embeddings.size(1))
+                score_chunks.append(- self.dissimilarity(h + edges_extended, tails_extended))
+            elif inference_target == "tails":
+                t = tail_embeddings[:, start:end, :]
+                translated_heads = (head_embeddings + edge_embeddings).view(batch_size, 1, edge_embeddings.size(1))
+                score_chunks.append(- self.dissimilarity(translated_heads, t))
+            else:  # edges
+                e = edge_embeddings[:, start:end, :]
+                if hasattr(self, "evaluated_projections"):
+                    h = head_embeddings.view(batch_size, -1, edge_embeddings.size(2))
+                    t = tail_embeddings.view(batch_size, -1, edge_embeddings.size(2))
+                    if h.size(1) > 1:
+                        # Heads and tails projected for each candidate edge
+                        h, t = h[:, start:end, :], t[:, start:end, :]
+                else:
+                    h = head_embeddings.view(batch_size, -1, head_embeddings.size(1))
+                    t = tail_embeddings.view(batch_size, -1, tail_embeddings.size(1))
+                score_chunks.append(- self.dissimilarity(h + e, t))
+        return torch.cat(score_chunks, dim=1)
 
 
 
 class TransE(TranslationalDecoder):
-    def __init__(self, dissimilarity_type: Literal["L1", "L2"] = "L2"):
+    def __init__(self, dissimilarity_type: Literal["L1", "L2"] = "L2", squared_l2: bool = True):
         """
         Implementation of TransE model detailed in the paper referenced below.
 
@@ -379,6 +464,9 @@ class TransE(TranslationalDecoder):
         : The type of dissimilarity function that will be used, 
         either "L1" or "L2".
 
+        **squared_l2** *(bool, default to True)*
+        : Whether the L2 dissimilarity is squared (||.||_2^2) or not (||.||_2).
+
         Raises
         ------
 
@@ -398,8 +486,13 @@ class TransE(TranslationalDecoder):
         match dissimilarity_type:
             case "L1":
                 self.dissimilarity = l1_dissimilarity
+                # Used by `inference_score` to score shared candidates with `torch.cdist`
+                self.inference_norm_p = 1
+                self.inference_norm_squared = False
             case "L2":
-                self.dissimilarity = l2_dissimilarity
+                self.dissimilarity = l2_dissimilarity_function(squared_l2)
+                self.inference_norm_p = 2
+                self.inference_norm_squared = squared_l2
             case _:
                 raise ValueError(f"TransE decoder can only use L1 or L2 dissimilarity, but got \"{dissimilarity_type}\"")
 
@@ -560,7 +653,9 @@ class TransH(TranslationalDecoder):
                 embedding_dimensions: int,
                 node_count: int,
                 edge_count: int,
-                device: torch.device):
+                device: torch.device,
+                initializer: Initializer | None = None,
+                squared_l2: bool = True):
         """
         Implementation of TransH model detailed in the paper referenced below.
 
@@ -614,13 +709,14 @@ class TransH(TranslationalDecoder):
 
         """
         super().__init__()
-        initializer = Initializer()
+        initializer = initializer or Initializer()
         self.normal_vector = initializer.initialize_embedding(
-                    edge_count, 
-                    embedding_dimensions, 
-                    device)
+                    edge_count,
+                    embedding_dimensions,
+                    device,
+                    target = "decoder")
         
-        self.dissimilarity = l2_dissimilarity
+        self.dissimilarity = l2_dissimilarity_function(squared_l2)
 
         self.evaluated_projections = False
         self.projected_nodes = Parameter(empty(size = (edge_count,
@@ -628,6 +724,13 @@ class TransH(TranslationalDecoder):
                                                     embedding_dimensions)),
                                                     requires_grad = False)
 
+    def embedding_parameters(self) -> list[Parameter]:
+        """
+        The embedding-like parameters of the decoder, which the normalizer and the regularizer can be
+        applied to (`decoder` target): the normal vector of each edge hyperplane, kept of unit L2 norm in
+        the paper.
+        """
+        return [self.normal_vector]
 
     def score(  self,
                 *,
@@ -745,8 +848,9 @@ class TransH(TranslationalDecoder):
         for embedding in node_embeddings:
             embedding.data = normalize(embedding.data, p = 2, dim = 1)
         edge_embeddings.data = normalize(edge_embeddings.data, p = 2, dim = 1)
-        self.normal_vector = normalize(self.normal_vector, p = 2, dim = 1)
-        
+        self.normal_vector.data = normalize(self.normal_vector.data, p = 2, dim = 1)
+        self.evaluated_projections = False
+
         return node_embeddings, edge_embeddings
 
 
@@ -854,30 +958,31 @@ class TransH(TranslationalDecoder):
         Notes
         -----
         
-        Assure that `self.evaluated_projections` is True. 
+        Assure that `self.evaluated_projections` is True.
         First check if it already is to avoid unnecessary calculations.
+
+        The projections are the same as in `score`: each node is projected onto the
+        hyperplane of each edge, whose normal vector is L2-normalized,
+        `h_perp = h - (h . w_r) w_r` with `||w_r|| = 1`.
 
         """
         if self.evaluated_projections:
             return
 
-        for i in tqdm(range(node_embeddings.size(0)), unit = "nodes", desc = "Projecting nodes"):
+        edge_count, node_count, embedding_dimensions = self.projected_nodes.shape
+        assert node_embeddings.shape == (node_count, embedding_dimensions), \
+            f"TransH expects node embeddings of shape {(node_count, embedding_dimensions)}, got {tuple(node_embeddings.shape)}."
 
-            normal_vector = self.normal_vector.view(self.normal_vector.size(1), self.normal_vector.size(2)) # edge_count, embedding_dimensions
-            mask = tensor([i], device = normal_vector.device).long()
+        with torch.no_grad():
+            # Same normalization of the normal vectors as in `score`
+            normal_vectors = normalize(self.normal_vector.detach(), p = 2, dim = 1)  # [edge_count, embedding_dimensions]
+            node_embeddings = node_embeddings.detach().to(device = normal_vectors.device, dtype = normal_vectors.dtype)
 
-            if normal_vector.is_cuda:
-                empty_cache()
-
-            # TODO: find better name
-            masked_node_embeddings = node_embeddings[mask]
-
-            normalized_components = (masked_node_embeddings.view(1, -1) * normal_vector).sum(dim = 1)
-            self.projected_nodes[:, i, :] = (masked_node_embeddings.view(1, -1)
-                                            - normalized_components.view(-1, 1)
-                                            * normal_vector)
-
-            del normalized_components
+            # One edge at a time: the temporary tensors stay of size [node_count, embedding_dimensions]
+            for edge_index in range(edge_count):
+                normal_vector = normal_vectors[edge_index]
+                normal_components = node_embeddings @ normal_vector  # [node_count]
+                self.projected_nodes[edge_index] = node_embeddings - normal_components.unsqueeze(1) * normal_vector
 
         self.evaluated_projections = True
 
@@ -892,7 +997,11 @@ class TransR(TranslationalDecoder):
                 device: torch.device,
                 sphere_embeddings: bool = False,
                 alpha: float = -1.0,
-                beta: float = -1.0):
+                beta: float = -1.0,
+                dissimilarity_type: Literal["L1", "L2"] = "L2",
+                projection_normalization: Callable[[Tensor], Tensor] | None = None,
+                initializer: Initializer | None = None,
+                squared_l2: bool = True):
         """
         Implementation of TransR model detailed in the paper referenced below.
 
@@ -945,6 +1054,27 @@ class TransR(TranslationalDecoder):
         
         **beta** *(float, default to -1)*
         : Hyperparameter used for spheric scoring. Only used if `sphere_embeddings` is True.
+        
+        **dissimilarity_type** *(Literal["L1", "L2"], default to "L2")*
+        : The type of dissimilarity function that will be used, either "L1" or "L2".
+        : The original paper reports L1 as the best dissimilarity on WN18 and FB15k.
+
+        **squared_l2** *(bool, default to True)*
+        : Whether the L2 dissimilarity is squared (||.||_2^2) or not (||.||_2).
+        
+        **projection_normalization** *(Callable[[torch.Tensor], torch.Tensor], optional)*
+        : Function applied to the node embeddings once projected in the edge-specific
+        : sub-space, both during training and inference. The original paper constrains the
+        : projected entities to have a L2 norm lower than 1 (``||h M_r|| <= 1``), which is
+        : enforced by a L2 normalization. If None, the projected embeddings are left as-is.
+        : The Architect sets it to the training normalization of the configuration
+        : (`[model.normalizer]`) when it targets the nodes.
+
+        Raises
+        ------
+        
+        **ValueError**
+        : The dissimilarity_type must be "L1" or "L2".
 
         Attributes
         ----------
@@ -971,6 +1101,9 @@ class TransR(TranslationalDecoder):
         to tail embeddings.
         : See details from torchkge here: <https://torchkge.readthedocs.io/en/latest/reference/utils.html#dissimilarities>
         
+        **projection_normalization** *(Callable[[torch.Tensor], torch.Tensor] or None)*
+        : Function applied to the projected node embeddings.
+        
         **evaluated_projections** *(bool)*
         : Indicates whether `projected_nodes` has been computed.
         : Set to True by `evaluate_projections`; reset to False at the start of each `score` call.
@@ -995,13 +1128,22 @@ class TransR(TranslationalDecoder):
         self.node_embedding_dimensions = node_embedding_dimensions
         self.edge_embedding_dimensions = edge_embedding_dimensions
 
-        initializer = Initializer()
+        initializer = initializer or Initializer()
         self.projection_matrix = initializer.initialize_embedding(
-                        edge_count, 
-                        edge_embedding_dimensions * node_embedding_dimensions, 
-                        device)
+                        edge_count,
+                        edge_embedding_dimensions * node_embedding_dimensions,
+                        device,
+                        target = "decoder")
 
-        self.dissimilarity = l2_dissimilarity
+        match dissimilarity_type:
+            case "L1":
+                self.dissimilarity = l1_dissimilarity
+            case "L2":
+                self.dissimilarity = l2_dissimilarity_function(squared_l2)
+            case _:
+                raise ValueError(f"TransR decoder can only use L1 or L2 dissimilarity, but got \"{dissimilarity_type}\"")
+
+        self.projection_normalization = projection_normalization
 
         self.evaluated_projections = False
         self.projected_nodes = Parameter(empty(size = ( edge_count,
@@ -1011,7 +1153,7 @@ class TransR(TranslationalDecoder):
         
         # For SpherE
         self.sphere_embeddings = sphere_embeddings
-        self.node_radii = initializer.initialize_embedding(self.node_count, 1, device)	# 1 for the sphere radius
+        self.node_radii = Initializer().initialize_embedding(self.node_count, 1, device)	# 1 for the sphere radius
         self.alpha = alpha
         self.beta = beta
 
@@ -1065,7 +1207,8 @@ class TransR(TranslationalDecoder):
         method itself (row-wise L2 normalization), and is now gathered in the
         `Normalizer` module (see `kgate.normalizers`), selected through the
         configuration (`[model.normalizer]`) and applied by the Architect
-        (see `Architect.scoring_function`).
+        (see `Architect.scoring_function`). The projected head and tail embeddings
+        are normalized by `projection_normalization`, if it is set.
         
         """
         self.evaluated_projections = False
@@ -1112,51 +1255,17 @@ class TransR(TranslationalDecoder):
         -------
         
         **projected_nodes_tensor** *(torch.Tensor, shape: [batch_size, edge_embedding_dimensions])*
-        : The node embeddings projected into the edge-specific sub-spaces.
+        : The node embeddings projected into the edge-specific sub-spaces, normalized
+        : by `projection_normalization` if it is set.
         
         """
         projected_nodes_tensor = matmul(projection_matrix, nodes.view(-1, self.node_embedding_dimensions, 1))
+        projected_nodes_tensor = projected_nodes_tensor.view(-1, self.edge_embedding_dimensions)
         
-        return projected_nodes_tensor.view(-1, self.edge_embedding_dimensions)
-    
-    
-    def normalize_parameters(self,
-                            node_embeddings: nn.ParameterList,
-                            edge_embeddings: nn.Parameter
-                            ) -> tuple[nn.ParameterList, nn.Parameter]:
-        """
-        Normalize parameters for the TransR model.
+        if self.projection_normalization is not None:
+            projected_nodes_tensor = self.projection_normalization(projected_nodes_tensor)
         
-        According to the original paper, the node embeddings and edge embeddings 
-        should be normalized.
-        
-        Arguments
-        ---------
-        
-        **node_embeddings** *(torch.nn.ParameterList, dtype: torch.float)*
-        : The node embedding as a ParameterList containing one Parameter per node type,
-        : each of shape [node_count for the node type, node_embedding_dimensions],
-        : or only one if there is no node type.
-        
-        **edge_embeddings** *(torch.nn.Parameter, dtype: torch.float, shape: [edge_count, edge_embedding_dimensions])*
-        : The edge embedding.
-        
-        Returns
-        -------
-        
-        **node_embeddings** *(torch.nn.ParameterList, dtype: torch.float)*
-        : The normalized node embedding object (row-wise L2 normalization in place).
-        
-        **edge_embeddings** *(torch.nn.Parameter, dtype: torch.float)*
-        : The normalized edge embedding object.
-        
-        """
-        for embedding in node_embeddings:
-            embedding.data = normalize(embedding.data, p = 2, dim = 1)
-
-        edge_embeddings.data = normalize(edge_embeddings.data, p = 2, dim = 1)
-        
-        return node_embeddings, edge_embeddings
+        return projected_nodes_tensor
     
     
     def get_embeddings(self) -> dict[str, Tensor]:
@@ -1285,8 +1394,11 @@ class TransR(TranslationalDecoder):
             masked_node_embeddings = node_embeddings[mask]
             
             projected_masked_node_embeddings = matmul(projection_matrices, masked_node_embeddings.view(self.node_embedding_dimensions))
-            projected_masked_node_embeddings = projected_masked_node_embeddings.view(self.edge_count, self.edge_embedding_dimensions, 1)
-            self.projected_nodes[:, i, :] = projected_masked_node_embeddings.view(self.edge_count, self.edge_embedding_dimensions)
+            projected_masked_node_embeddings = projected_masked_node_embeddings.view(self.edge_count, self.edge_embedding_dimensions)
+            # Same normalization of the projected nodes as during training (see `project`)
+            if self.projection_normalization is not None:
+                projected_masked_node_embeddings = self.projection_normalization(projected_masked_node_embeddings)
+            self.projected_nodes[:, i, :] = projected_masked_node_embeddings
             # projected_nodes is an object equivalent to projected_masked_node_embeddings
 
             del projected_masked_node_embeddings
@@ -1375,7 +1487,9 @@ class TransD(TranslationalDecoder):
                 edge_count: int,
                 node_embedding_dimensions: int,
                 edge_embedding_dimensions: int,
-                device: torch.device):
+                device: torch.device,
+                initializer: Initializer | None = None,
+                squared_l2: bool = True):
         """
         Implementation of TransD model detailed in the paper referenced below.
 
@@ -1455,16 +1569,18 @@ class TransD(TranslationalDecoder):
         self.node_embedding_dimensions = node_embedding_dimensions
         self.edge_embedding_dimensions = edge_embedding_dimensions
         
-        initializer = Initializer()
+        initializer = initializer or Initializer()
         # TODO: Might be changed to have 2 embedding spaces instead (meaning it will be encoded by a GNN if present)
         self.node_projection_vector = initializer.initialize_embedding(self.node_count,
                                                                        self.node_embedding_dimensions,
-                                                                       device)
+                                                                       device,
+                                                                       target = "decoder")
         self.edge_projection_vector = initializer.initialize_embedding(self.edge_count, 
                                                                        self.edge_embedding_dimensions, 
-                                                                       device)
+                                                                       device,
+                                                                       target = "decoder")
 
-        self.dissimilarity = l2_dissimilarity
+        self.dissimilarity = l2_dissimilarity_function(squared_l2)
 
         self.evaluated_projections = False
         self.projected_nodes = Parameter(empty(size = ( edge_count,
@@ -1472,6 +1588,12 @@ class TransD(TranslationalDecoder):
                                                         node_embedding_dimensions)),
                                                         requires_grad = False)
 
+    def embedding_parameters(self) -> list[Parameter]:
+        """
+        The embedding-like parameters of the decoder, which the normalizer and the regularizer can be
+        applied to (`decoder` target): the node and edge projection vectors, L2-normalized by TorchKGE.
+        """
+        return [self.node_projection_vector, self.edge_projection_vector]
 
     def score(  self,
                 *,
@@ -2345,40 +2467,32 @@ class RotatE(TranslationalDecoder):
         else:
             raise ValueError("Mismatch in the shapes of the embeddings. To properly infer tails, heads or edges, the corresponding tensor must be of length 3 and the other two of length 2.")
 
+        # The score is linear in the real and imaginary parts of the candidates: score
+        # each part with a matrix product (see `scoring_utils.candidate_dot`) instead of
+        # materializing the [batch_size, candidate_count, embedding_dimensions] products.
         if inference_target == "heads":
-            score = (real_head_embeddings * 
-                        (real_edge_embeddings * real_tail_embeddings 
-                         + imaginary_edge_embeddings * imaginary_tail_embeddings
-                        ).view(batch_size, 1, self.embedding_dimensions)
-                    + imaginary_head_embeddings * 
-                        (real_edge_embeddings * imaginary_tail_embeddings
-                        - imaginary_edge_embeddings * real_tail_embeddings
-                        ).view(batch_size, 1, self.embedding_dimensions)
-                    ).sum(dim = 2)
+            score = candidate_dot(real_edge_embeddings * real_tail_embeddings
+                                  + imaginary_edge_embeddings * imaginary_tail_embeddings,
+                                  real_head_embeddings) \
+                  + candidate_dot(real_edge_embeddings * imaginary_tail_embeddings
+                                  - imaginary_edge_embeddings * real_tail_embeddings,
+                                  imaginary_head_embeddings)
             return score
-        
         elif inference_target == "tails":
-            score = ((real_head_embeddings * real_edge_embeddings
-                        - imaginary_head_embeddings * imaginary_edge_embeddings
-                        ).view(batch_size, 1, self.embedding_dimensions)
-                    * real_tail_embeddings
-                    + (real_head_embeddings * imaginary_edge_embeddings
-                        + imaginary_head_embeddings * real_edge_embeddings
-                        ).view(batch_size, 1, self.embedding_dimensions)
-                    * imaginary_tail_embeddings
-                    ).sum(dim = 2)
+            score = candidate_dot(real_head_embeddings * real_edge_embeddings
+                                  - imaginary_head_embeddings * imaginary_edge_embeddings,
+                                  real_tail_embeddings) \
+                  + candidate_dot(real_head_embeddings * imaginary_edge_embeddings
+                                  + imaginary_head_embeddings * real_edge_embeddings,
+                                  imaginary_tail_embeddings)
             return score
-        
         elif inference_target == "edges":
-            score = ((real_head_embeddings * real_tail_embeddings
-                        + imaginary_head_embeddings * imaginary_tail_embeddings
-                        ).view(batch_size, 1, self.embedding_dimensions)
-                    * real_edge_embeddings
-                    + (real_head_embeddings * imaginary_tail_embeddings
-                        - imaginary_head_embeddings * real_tail_embeddings
-                        ).view(batch_size, 1, self.embedding_dimensions)
-                    * imaginary_edge_embeddings
-                    ).sum(dim = 2)
+            score = candidate_dot(real_head_embeddings * real_tail_embeddings
+                                  + imaginary_head_embeddings * imaginary_tail_embeddings,
+                                  real_edge_embeddings) \
+                  + candidate_dot(real_head_embeddings * imaginary_tail_embeddings
+                                  - imaginary_head_embeddings * real_tail_embeddings,
+                                  imaginary_edge_embeddings)
             return score
     
 

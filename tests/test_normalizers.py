@@ -175,7 +175,7 @@ class TestNormalizer:
 
 class TestBuiltinFunctions:
     def test_registered_functions(self):
-        assert set(NORMALIZER_FUNCTIONS.keys()) == {"L1", "L2"}
+        assert set(NORMALIZER_FUNCTIONS.keys()) == {"L1", "L2", "L1_max", "L2_max", "unit_modulus"}
 
     def test_l2_normalize_matches_torch(self):
         x = torch.randn(4, 5)
@@ -193,7 +193,8 @@ class TestBuiltinFunctions:
 
 class TestConfiguration:
     def test_defaults(self):
-        normalizer_config = Configuration().normalizer
+        # Template defaults, without the base preset of the default decoder
+        normalizer_config = Configuration(config_dict = {"auto_preset": False}).normalizer
         assert normalizer_config.initial_normalization == "L2"
         assert normalizer_config.training_normalization == "L2"
         assert normalizer_config.initial_parameters == "all"
@@ -275,7 +276,8 @@ class TestConfiguration:
 
 class TestModules:
     def test_default(self, embedded_kg):
-        normalizer = initialize_normalizer(Configuration().normalizer, embedded_kg)
+        # Template defaults, without the base preset of the default decoder
+        normalizer = initialize_normalizer(Configuration(config_dict = {"auto_preset": False}).normalizer, embedded_kg)
 
         assert isinstance(normalizer, Normalizer)
         assert normalizer.initial_normalization is l2_normalize
@@ -370,6 +372,7 @@ class TestArchitectWiring:
             knowledge_graph=embedded_kg,
             output_directory=str(tmp_path / "out"),
             preprocessing = {"run_preprocessing": False},
+            auto_preset = False,
         )
 
         architect.initialize_model()
@@ -386,6 +389,7 @@ class TestArchitectWiring:
             knowledge_graph=embedded_kg,
             output_directory=str(tmp_path / "out"),
             preprocessing = {"run_preprocessing": False},
+            auto_preset = False,
         )
         architect.initialize_model()
 
@@ -407,6 +411,7 @@ class TestArchitectWiring:
             knowledge_graph=embedded_kg,
             output_directory=str(tmp_path / "out"),
             preprocessing = {"run_preprocessing": False},
+            auto_preset = False,
             model = {"encoder": {"name": "GCN", "gnn_layer_number": 1}},
         )
         architect.initialize_model()
@@ -431,6 +436,7 @@ class TestArchitectWiring:
             knowledge_graph=embedded_kg,
             output_directory=str(tmp_path / "out"),
             preprocessing = {"run_preprocessing": False},
+            auto_preset = False,
             model = {"encoder": {"name": "GCN", "gnn_layer_number": 1}},
         )
         architect.initialize_model()
@@ -462,6 +468,7 @@ class TestArchitectWiring:
             knowledge_graph=embedded_kg,
             output_directory=str(tmp_path / "out"),
             preprocessing = {"run_preprocessing": False},
+            auto_preset = False,
         )
         architect.initialize_model()
 
@@ -489,6 +496,7 @@ class TestArchitectWiring:
             knowledge_graph=embedded_kg,
             output_directory=str(tmp_path / "out"),
             preprocessing = {"run_preprocessing": False},
+            auto_preset = False,
             model = {
                 "decoder": {"name": "DistMult"},
                 "normalizer": {"initial_normalization": "None", "training_normalization": "None"}
